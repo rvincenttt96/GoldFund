@@ -176,7 +176,11 @@ class IMEAdapter:
         )
 
     @staticmethod
-    def _normalize(row: dict[str, Any]) -> IMEContractSnapshot:
+    def _normalize(row: dict[str, Any], *, price_multiplier: Decimal = Decimal("1")) -> IMEContractSnapshot:
+        def _scaled(val: Any) -> Optional[Decimal]:
+            p = _positive(val)
+            return (p * price_multiplier) if p is not None else None
+
         return IMEContractSnapshot(
             contract_code=str(row.get("ContractCode") or "").strip(),
             description=(
@@ -184,12 +188,12 @@ class IMEAdapter:
                 if row.get("ContractDescription")
                 else None
             ),
-            best_ask=_positive(row.get("AskPrice1")),
+            best_ask=_scaled(row.get("AskPrice1")),
             best_ask_volume=_positive(row.get("AskVolume1")),
-            best_bid=_positive(row.get("BidPrice1")),
+            best_bid=_scaled(row.get("BidPrice1")),
             best_bid_volume=_positive(row.get("BidVolume1")),
-            last_price=_positive(row.get("LastTradedPrice")),
-            settlement_price=_positive(row.get("LastSettlementPrice")),
+            last_price=_scaled(row.get("LastTradedPrice")),
+            settlement_price=_scaled(row.get("LastSettlementPrice")),
             trade_value=_positive(row.get("TradesValue")),
             trade_volume=_positive(row.get("TradesVolume")),
             trade_count=_integer(row.get("TradesCount")),
@@ -219,11 +223,23 @@ class IMEAdapter:
         bullion_raw = by_code.get(self.bullion_contract_code)
         coin_raw = by_code.get(self.coin_contract_code)
 
+        # IME GoldCoin certificate trades as 1/ContractSize of a full coin (e.g. ContractSize=1000).
+        # ValuationEngine compares ime_coin_price against fair price of 1 FULL coin (7.3197g pure gold).
+        coin_mult = Decimal("1")
+        if coin_raw is not None:
+            cs = _integer(coin_raw.get("ContractSize"))
+            if cs is not None and cs > 1:
+                coin_mult = Decimal(cs)
+
         return IMEMarketSnapshot(
             fetched_at=datetime.now(TEHRAN),
             bullion=(
                 self._normalize(bullion_raw) if bullion_raw else None
             ),
-            coin=self._normalize(coin_raw) if coin_raw else None,
+            coin=(
+                self._normalize(coin_raw, price_multiplier=coin_mult)
+                if coin_raw
+                else None
+            ),
             raw=rows,
         )

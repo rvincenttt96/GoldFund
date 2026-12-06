@@ -51,7 +51,8 @@ class TelegramBotClient:
         session: Optional[requests.Session] = None,
     ):
         self.config = config
-        self.cfw_session = cfw_session or CFWSession.load()
+        self.api_base_override = os.getenv("TELEGRAM_API_BASE", "").strip().rstrip("/")
+        self.cfw_session = cfw_session or (None if self.api_base_override else CFWSession.load())
         self.session = session or requests.Session()
 
     @classmethod
@@ -59,7 +60,7 @@ class TelegramBotClient:
         return cls(TelegramClientConfig.from_env())
 
     def _url(self, method: str) -> str:
-        base_url = self.cfw_session.api_base_url().rstrip("/")
+        base_url = self.api_base_override or self.cfw_session.api_base_url().rstrip("/")
         return f"{base_url}/bot{self.config.token}/{method}"
 
     @staticmethod

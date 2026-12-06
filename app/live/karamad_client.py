@@ -758,7 +758,7 @@ class KaramadClient:
         if side == "sell":
             limited = int(low)
         elif side == "buy":
-            limited = int(high)
+            limited = self.clamp_price(int(price))
         else:
             limited = self.clamp_price(int(price))
         logger.info(

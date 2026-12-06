@@ -92,8 +92,14 @@ def main() -> int:
             client.select_symbol(args.target)
             have = int(client.read_sellable_qty() or 0)
             extra = args.qty
-            if extra <= 0 and args.budget_rial > 0:
-                extra = int(qty_for_budget(budget_rial=args.budget_rial, price_rial=target_ask))
+            budget_rial = args.budget_rial
+            if extra <= 0 and budget_rial <= 0:
+                balances = client.read_balances()
+                power = int(balances.get("قدرت خرید سهام") or 0)
+                budget_rial = int(power * 0.998)
+                logger.info("auto-read broker buying power=%s -> budget_rial=%s", power, budget_rial)
+            if extra <= 0 and budget_rial > 0:
+                extra = int(qty_for_budget(budget_rial=budget_rial, price_rial=target_ask))
             if extra <= 0:
                 raise RuntimeError("NO_BUY_QTY")
             if not meets_etf_min_notional(qty=extra, price_rial=target_ask):
