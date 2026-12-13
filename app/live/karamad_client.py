@@ -631,6 +631,7 @@ class KaramadClient:
         return False
 
     def wait_until_bought(self, symbol: str, *, min_qty: int, timeout: float = 90.0) -> Optional[int]:
+        """Return filled qty only when holdings/sellable reach min_qty; else None on timeout."""
         deadline = time.time() + timeout
         last: Optional[int] = None
         need = max(1, int(min_qty))
@@ -641,13 +642,25 @@ class KaramadClient:
                 qty = self.read_sellable_qty() or 0
                 held = self.read_holdings_qty() or 0
                 last = max(qty, held)
-                logger.info("wait_until_bought %s sellable=%s holdings=%s need>=%s", symbol, qty, held, need)
+                logger.info(
+                    "wait_until_bought %s sellable=%s holdings=%s need>=%s",
+                    symbol,
+                    qty,
+                    held,
+                    need,
+                )
                 if last >= need:
                     return last
             except Exception:
                 logger.exception("wait_until_bought poll failed symbol=%s", symbol)
             time.sleep(3)
-        return last
+        logger.warning(
+            "wait_until_bought timeout symbol=%s last=%s need>=%s",
+            symbol,
+            last,
+            need,
+        )
+        return None
 
     def read_notification(self, timeout=8) -> Optional[str]:
         try:
@@ -775,8 +788,17 @@ class KaramadClient:
         label = (btn.text or "").replace("\n", " ").strip()
         if symbol not in label:
             raise RuntimeError(f"button {label} is not {symbol}")
-        # Refill immediately before click; Angular resets ceiling/qty=1 during delays.
+        # Let Angular settle, then refill — it often resets ceiling/qty=1 during delays.
+        time.sleep(self.confirm_seconds)
         self.fill_order_panel(limited, int(quantity))
+        btn = wait_clickable(
+            self.driver,
+            (By.XPATH, f"//app-dashboard-common-order-panel//button[contains(., '{word}')]"),
+            timeout=10,
+        )
+        label = (btn.text or "").replace("\n", " ").strip()
+        if symbol not in label:
+            raise RuntimeError(f"button {label} is not {symbol}")
         if not actually_click:
             logger.info("DRY_RUN skip click %s", label)
             return f"DRY_RUN:{label}", None
@@ -785,7 +807,6 @@ class KaramadClient:
             btn,
         )
         logger.info("clicked %s @ %s x%s", label, limited, quantity)
-        notif = None
         time.sleep(3)
         notif = self.read_notification()
         return label, notif

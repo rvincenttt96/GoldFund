@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import logging
 import os
 import sys
@@ -29,6 +30,8 @@ from app.live.sizing import (  # noqa: E402
     toman_to_rial,
 )
 from app.live.store import LiveStore  # noqa: E402
+
+LIVE_LOCK_PATH = PROJECT_ROOT / "runtime_state" / "karamad_live.lock"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -64,6 +67,16 @@ def main() -> int:
     parser.add_argument("--buy-only", action="store_true")
     parser.add_argument("--budget-rial", type=int, default=0, help="with --buy-only, size the ticket from this sleeve remainder")
     args = parser.parse_args()
+
+    LIVE_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    lock_fh = LIVE_LOCK_PATH.open("w", encoding="utf-8")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        logger.error("karamad_live.lock held — stop karamad-live-a first")
+        return 3
+    lock_fh.write(str(os.getpid()))
+    lock_fh.flush()
 
     store = LiveStore(SessionLocal)
     client = _client()
@@ -199,8 +212,15 @@ def main() -> int:
                 current_units=Decimal("0"),
             )
             raise RuntimeError(f"BUY_REJECTED:{buy_notif}")
-        filled = client.wait_until_bought(args.target, min_qty=max(1, int(buy_qty * Decimal("0.8"))), timeout=120)
-        if not filled:
+        filled = client.wait_until_bought(
+            args.target, min_qty=max(1, int(buy_qty * Decimal("0.9"))), timeout=120
+        )
+        if filled is None or int(filled) <= 0:
+            try:
+                client.cancel_open_orders(args.target)
+                client.cancel_open_orders(args.source)
+            except Exception:
+                logger.exception("manual cancel_open_orders failed")
             store.set_state(
                 frozen=True,
                 freeze_reason="MANUAL_SELL_OK_BUY_NOT_FILLED",
@@ -250,6 +270,10 @@ def main() -> int:
         return 1
     finally:
         client.close()
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_fh.close()
 
 
 if __name__ == "__main__":

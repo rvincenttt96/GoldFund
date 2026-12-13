@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import logging
 import os
 import signal
@@ -13,7 +14,7 @@ from dotenv import load_dotenv
 
 from app.database import Base, SessionLocal, engine
 from app.live.karamad_client import KaramadClient
-from app.live.policy import notification_ok, order_rejected
+from app.live.policy import order_only_queued, order_rejected
 from app.live.sizing import (
     is_whitelisted,
     live_buy_budget_rial,
@@ -32,6 +33,35 @@ load_dotenv(PROJECT_ROOT / ".env")
 
 logger = logging.getLogger("wallex_gold.live")
 STRATEGY_A = "RELATIVE_BUY_HOLD"
+LIVE_LOCK_PATH = PROJECT_ROOT / "runtime_state" / "karamad_live.lock"
+
+
+class _LiveProcessLock:
+    """Exclusive lock so worker and manual_live_rotate never share one Chrome profile."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.handle = None
+
+    def acquire(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.handle = self.path.open("w", encoding="utf-8")
+        try:
+            fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(
+                "Another Karamad live process already holds karamad_live.lock"
+            ) from exc
+        self.handle.write(str(os.getpid()))
+        self.handle.flush()
+
+    def release(self) -> None:
+        if self.handle is not None:
+            try:
+                fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
+            finally:
+                self.handle.close()
+                self.handle = None
 
 
 def _configure_logging() -> None:
@@ -234,38 +264,127 @@ class LiveStrategyAWorker:
                 quantity=int(qty),
                 actually_click=not self.dry_run,
             )
-            ok, reason = (True, "DRY_RUN") if self.dry_run else notification_ok(notif)
+            if self.dry_run:
+                self.store.update_order(
+                    order_id,
+                    status="DRY_RUN",
+                    price=Decimal(ask),
+                    quantity=qty,
+                    notional_rial=qty * Decimal(ask),
+                    broker_notification=notif,
+                    details={"button": label, "buying_power": power, "budget": str(budget)},
+                )
+                notify_ops(
+                    f"⚡️ DRY-RUN خرید اولیه Strategy A\n"
+                    f"{self.anchor} | تعداد {qty} | قیمت {ask:,} ریال\n"
+                    f"بودجه {int(budget):,} ریال"
+                )
+                return
+
+            if order_rejected(notif):
+                self.store.update_order(
+                    order_id,
+                    status="FAILED",
+                    broker_notification=notif,
+                    error_message=f"BOOTSTRAP_REJECTED:{notif}",
+                    details={"button": label},
+                )
+                self.client.save_debug("bootstrap_rejected")
+                notify_ops(f"Live A خرید اولیه رد شد: {notif}")
+                return
+
+            # Click happened — do not reclaim this intent for another click today.
             self.store.update_order(
                 order_id,
-                status="DRY_RUN" if self.dry_run else ("FILLED" if ok else "FAILED"),
+                status="AWAITING_FILL",
                 price=Decimal(ask),
                 quantity=qty,
                 notional_rial=qty * Decimal(ask),
                 broker_notification=notif,
-                error_message=None if ok else reason,
-                details={"button": label, "buying_power": power, "budget": str(budget)},
+                details={
+                    "button": label,
+                    "buying_power": power,
+                    "budget": str(budget),
+                    "queued_toast": order_only_queued(notif),
+                },
             )
-            if ok:
-                if not self.dry_run:
-                    self.store.set_state(
-                        current_symbol=self.anchor,
-                        current_units=qty,
-                        last_signal_id=None,
-                        details={"cost_rial": int(qty * Decimal(ask)), "entry_price": int(ask)},
-                    )
-                mode = "DRY-RUN " if self.dry_run else "حساب واقعی | "
-                notify_ops(
-                    f"⚡️ {mode}خرید اولیه Strategy A\n"
-                    f"{self.anchor} | تعداد {qty} | قیمت {ask:,} ریال\n"
-                    f"بودجه {int(budget):,} ریال"
+            filled_qty = self.client.wait_until_bought(
+                self.anchor, min_qty=max(1, int(qty * Decimal("0.9"))), timeout=90
+            )
+            if filled_qty is None or int(filled_qty) <= 0:
+                try:
+                    self.client.cancel_open_orders(self.anchor)
+                except Exception:
+                    logger.exception("bootstrap cancel_open_orders failed")
+                self.store.update_order(
+                    order_id,
+                    status="FAILED",
+                    error_message="BOOTSTRAP_NOT_FILLED",
+                    broker_notification=notif,
                 )
-            else:
-                self.client.save_debug("bootstrap_failed")
-                notify_ops(f"Live A خرید اولیه ناموفق: {reason}")
+                self.client.save_debug("bootstrap_not_filled")
+                notify_ops(
+                    f"Live A خرید اولیه {self.anchor} به هسته رفت ولی پر نشد. "
+                    f"هلدینگ ثبت نشد؛ سفارش‌های باز لغو شد."
+                )
+                return
+
+            filled = Decimal(int(filled_qty))
+            self.store.set_state(
+                current_symbol=self.anchor,
+                current_units=filled,
+                last_signal_id=None,
+                details={"cost_rial": int(filled * Decimal(ask)), "entry_price": int(ask)},
+            )
+            self.store.update_order(
+                order_id,
+                status="FILLED",
+                quantity=filled,
+                notional_rial=filled * Decimal(ask),
+                broker_notification=notif,
+                error_message=None,
+            )
+            notify_ops(
+                f"⚡️ حساب واقعی | خرید اولیه Strategy A\n"
+                f"{self.anchor} | تعداد {int(filled)} | قیمت {ask:,} ریال\n"
+                f"بودجه {int(budget):,} ریال"
+            )
         except Exception as exc:
             logger.exception("bootstrap failed")
             self.store.update_order(order_id, status="FAILED", error_message=str(exc))
             self.client.save_debug("bootstrap_error")
+
+    def _freeze_after_sell(
+        self,
+        *,
+        order_id: int,
+        reason: str,
+        source_symbol: str,
+        target_symbol: str | None,
+        broker_notification: str | None = None,
+        details: dict | None = None,
+    ) -> None:
+        """Cash after a filled sell must never fall through to bootstrap."""
+        try:
+            if target_symbol:
+                self.client.cancel_open_orders(target_symbol)
+            if source_symbol:
+                self.client.cancel_open_orders(source_symbol)
+        except Exception:
+            logger.exception("cancel_open_orders after sell failed")
+        self.store.set_state(
+            frozen=True,
+            freeze_reason=reason,
+            current_symbol=None,
+            current_units=Decimal("0"),
+        )
+        self.store.update_order(
+            order_id,
+            status="PARTIAL",
+            broker_notification=broker_notification,
+            error_message=reason,
+            details=details or {},
+        )
 
     def _execute_rotation(self, item: dict) -> None:
         signal_id = int(item["signal_id"])
@@ -287,6 +406,7 @@ class LiveStrategyAWorker:
         if order_id is None:
             return
         state = self.store.get_state()
+        sell_filled = False
         try:
             if not source_symbol or not target_symbol:
                 self.store.update_order(order_id, status="REJECTED", error_message="MISSING_SYMBOL")
@@ -312,10 +432,15 @@ class LiveStrategyAWorker:
                 )
                 return
             quotes = self.store.quotes_for_cycle(cycle_id)
-            source_bid = quotes.get(source_symbol, {}).get("best_bid")
-            target_ask = quotes.get(target_symbol, {}).get("best_ask")
+            source_quote = quotes.get(source_symbol, {})
+            target_quote = quotes.get(target_symbol, {})
+            source_bid = source_quote.get("best_bid")
+            target_ask = target_quote.get("best_ask")
             if source_bid is None or target_ask is None:
                 self.store.update_order(order_id, status="SKIPPED", error_message="QUOTE_MISSING")
+                return
+            if source_quote.get("data_valid") is False or target_quote.get("data_valid") is False:
+                self.store.update_order(order_id, status="SKIPPED", error_message="QUOTE_INVALID")
                 return
             units = int(state["current_units"])
             if units <= 0:
@@ -337,6 +462,13 @@ class LiveStrategyAWorker:
             elif order_rejected(sell_notif):
                 sell_ok, sell_reason = False, sell_notif or "SELL_REJECTED"
             else:
+                # Click accepted or queued — wait for inventory, never toast-as-fill.
+                self.store.update_order(
+                    order_id,
+                    status="AWAITING_FILL",
+                    broker_notification=sell_notif,
+                    details={"sell_button": sell_label, "phase": "SELL"},
+                )
                 sell_ok, sell_reason = True, sell_notif or "WAITING_FILL"
             if not sell_ok:
                 self.store.update_order(
@@ -353,12 +485,20 @@ class LiveStrategyAWorker:
             if not self.dry_run:
                 sold = self.client.wait_until_sold(source_symbol, timeout=90)
                 if not sold:
+                    try:
+                        self.client.cancel_open_orders(source_symbol)
+                    except Exception:
+                        logger.exception("cancel after SELL_NOT_FILLED failed")
                     self.store.update_order(
                         order_id,
                         status="FAILED",
                         broker_notification=sell_notif,
                         error_message="SELL_NOT_FILLED",
-                        details={"sell_button": sell_label, "held_symbol": source_symbol, "held_units": units},
+                        details={
+                            "sell_button": sell_label,
+                            "held_symbol": source_symbol,
+                            "held_units": units,
+                        },
                     )
                     self.client.save_debug(f"sell_not_filled_{signal_id}")
                     notify_ops(
@@ -366,6 +506,7 @@ class LiveStrategyAWorker:
                         f"هلدینگ {units} واحد سر جایش ماند؛ خریدی زده نشد."
                     )
                     return
+                sell_filled = True
                 self.store.set_state(current_symbol=None, current_units=Decimal("0"))
 
             balances = self.client.read_balances()
@@ -383,17 +524,12 @@ class LiveStrategyAWorker:
                 )
                 buy_qty = qty_for_budget(budget_rial=budget, price_rial=buy_price)
             if buy_qty <= 0 or not meets_etf_min_notional(qty=buy_qty, price_rial=buy_price):
-                self.store.set_state(
-                    frozen=True,
-                    freeze_reason="SELL_OK_BUY_BELOW_ETF_MIN",
-                    current_symbol=None,
-                    current_units=Decimal("0"),
-                )
-                self.store.update_order(
-                    order_id,
-                    status="PARTIAL",
+                self._freeze_after_sell(
+                    order_id=order_id,
+                    reason="SELL_OK_BUY_BELOW_ETF_MIN",
+                    source_symbol=source_symbol,
+                    target_symbol=target_symbol,
                     broker_notification=sell_notif,
-                    error_message="BUY_BELOW_ETF_MIN_AFTER_SELL",
                     details={"power": power, "budget": str(budget), "buy_price": buy_price},
                 )
                 notify_ops(
@@ -410,28 +546,33 @@ class LiveStrategyAWorker:
             )
             if self.dry_run:
                 buy_ok, buy_reason = True, "DRY_RUN"
+                filled_qty = int(buy_qty)
             elif order_rejected(buy_notif):
                 buy_ok, buy_reason = False, buy_notif or "BUY_REJECTED"
+                filled_qty = None
             else:
+                self.store.update_order(
+                    order_id,
+                    status="AWAITING_FILL",
+                    broker_notification=buy_notif,
+                    details={
+                        "sell_button": sell_label,
+                        "buy_button": buy_label,
+                        "phase": "BUY",
+                    },
+                )
                 filled_qty = self.client.wait_until_bought(
                     target_symbol, min_qty=max(1, int(buy_qty * Decimal("0.9"))), timeout=90
                 )
                 buy_ok = filled_qty is not None and int(filled_qty) > 0
                 buy_reason = buy_notif or ("BOUGHT" if buy_ok else "BUY_NOT_FILLED")
-                if buy_ok and filled_qty:
-                    buy_qty = Decimal(int(filled_qty))
             if not buy_ok:
-                self.store.set_state(
-                    frozen=True,
-                    freeze_reason=f"SELL_OK_BUY_FAILED:{buy_reason}",
-                    current_symbol=None,
-                    current_units=Decimal("0"),
-                )
-                self.store.update_order(
-                    order_id,
-                    status="PARTIAL",
+                self._freeze_after_sell(
+                    order_id=order_id,
+                    reason=f"SELL_OK_BUY_FAILED:{buy_reason}",
+                    source_symbol=source_symbol,
+                    target_symbol=target_symbol,
                     broker_notification=buy_notif,
-                    error_message=f"BUY_FAILED:{buy_reason}",
                     details={"sell_ok": True, "buy_button": buy_label},
                 )
                 self.client.save_debug(f"buy_failed_{signal_id}")
@@ -440,15 +581,16 @@ class LiveStrategyAWorker:
                 )
                 return
 
+            buy_qty = Decimal(int(filled_qty if filled_qty is not None else buy_qty))
             if not self.dry_run:
                 self.store.set_state(
                     current_symbol=target_symbol,
-                    current_units=Decimal(int(buy_qty)),
+                    current_units=buy_qty,
                     last_signal_id=signal_id,
                     frozen=False,
                     freeze_reason=None,
                     details={
-                        "cost_rial": int(Decimal(int(buy_qty)) * Decimal(str(target_ask))),
+                        "cost_rial": int(buy_qty * Decimal(str(target_ask))),
                         "entry_price": int(Decimal(str(target_ask))),
                     },
                 )
@@ -456,7 +598,7 @@ class LiveStrategyAWorker:
                 order_id,
                 status="DRY_RUN" if self.dry_run else "FILLED",
                 price=Decimal(str(target_ask)),
-                quantity=Decimal(int(buy_qty)),
+                quantity=buy_qty,
                 broker_notification=buy_notif,
                 details={
                     "sell_qty": units,
@@ -476,16 +618,33 @@ class LiveStrategyAWorker:
             )
         except Exception as exc:
             logger.exception("rotation failed signal=%s", signal_id)
-            self.store.update_order(order_id, status="FAILED", error_message=str(exc))
             self.client.save_debug(f"rotate_error_{signal_id}")
+            if sell_filled:
+                self._freeze_after_sell(
+                    order_id=order_id,
+                    reason=f"SELL_OK_EXCEPTION:{exc}",
+                    source_symbol=source_symbol or "",
+                    target_symbol=target_symbol,
+                    details={"exception": str(exc)},
+                )
+                notify_ops(
+                    f"Live A بعد از فروش {source_symbol} خطا خورد و فریز شد تا bootstrap اشتباه نزند.\n{exc}"
+                )
+            else:
+                self.store.update_order(order_id, status="FAILED", error_message=str(exc))
 
 
 def main() -> int:
     _configure_logging()
+    lock = _LiveProcessLock(LIVE_LOCK_PATH)
+    lock.acquire()
     worker = LiveStrategyAWorker()
     signal.signal(signal.SIGTERM, worker.request_stop)
     signal.signal(signal.SIGINT, worker.request_stop)
-    worker.run_forever()
+    try:
+        worker.run_forever()
+    finally:
+        lock.release()
     return 0
 
 

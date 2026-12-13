@@ -6,10 +6,18 @@ signals (`RELATIVE_BUY_HOLD`).
 
 ## Money
 
-- Cap on **new** cash: 50,000,000 toman (`500,000,000` rial)
+- Cap on **new** cash: set in `config/strategy_a_live.yaml` (`capital.max_toman`,
+  currently **5,000,000** toman) or override with `KARAMAD_MAX_TOMAN`
 - Budget = `min(قدرت خرید سهام, cap)`
 - Rotations invest the live position, including profit
 - Symbols: the 10 gold funds. Afran / Strategy B are never sent
+
+## Safety (live fills)
+
+- Bootstrap and rotation **never** treat “queued to core” toasts as fills
+- After a real sell fill, buy failure / timeout / exception **freezes** the live
+  account so the next tick cannot bootstrap عیار with cash by mistake
+- Worker and `manual_live_rotate.py` share `runtime_state/karamad_live.lock`
 
 ## Enable on the VPS
 
@@ -21,7 +29,7 @@ KARAMAD_LIVE_ENABLED=true
 KARAMAD_DRY_RUN=true
 KARAMAD_USERNAME=...
 KARAMAD_PASSWORD=...
-KARAMAD_MAX_TOMAN=50000000
+KARAMAD_MAX_TOMAN=5000000
 ```
 
 3. `sudo bash scripts/install_live_a.sh`

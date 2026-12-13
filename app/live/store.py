@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.live.policy import CLAIMED_SIGNAL_STATUSES, NO_RECLAIM_STATUSES
 from app.models import (
     FundMarketSnapshot,
     Instrument,
@@ -70,7 +71,8 @@ class LiveStore:
                         select(LiveOrder).where(LiveOrder.intent_key == intent_key)
                     )
                     if existing is not None:
-                        if existing.status in {"FILLED", "DRY_RUN", "PARTIAL"}:
+                        # Never reclaim after a submit/fill — avoids double-click.
+                        if existing.status in NO_RECLAIM_STATUSES:
                             return None
                         existing.status = "PENDING"
                         existing.error_message = None
@@ -114,7 +116,14 @@ class LiveStore:
             )
             if latest is None:
                 return []
-            claimed = select(LiveOrder.signal_id).where(LiveOrder.signal_id.is_not(None))
+            # FAILED / SKIPPED / REJECTED may be retried; PARTIAL/fills/inflight stay claimed.
+            claimed = (
+                select(LiveOrder.signal_id)
+                .where(
+                    LiveOrder.signal_id.is_not(None),
+                    LiveOrder.status.in_(sorted(CLAIMED_SIGNAL_STATUSES)),
+                )
+            )
             rows = session.execute(
                 select(Signal)
                 .where(
