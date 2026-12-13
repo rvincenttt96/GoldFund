@@ -3,6 +3,7 @@ from __future__ import annotations
 from decimal import Decimal
 import unittest
 
+from app.live.fill import nudge_limit_price
 from app.live.policy import (
     CLAIMED_SIGNAL_STATUSES,
     FAIL_WORDS,
@@ -133,6 +134,31 @@ class LiveNotificationTests(unittest.TestCase):
         self.assertNotIn("FAILED", NO_RECLAIM_STATUSES)
         self.assertIn("PENDING", CLAIMED_SIGNAL_STATUSES)
         self.assertNotIn("FAILED", CLAIMED_SIGNAL_STATUSES)
+
+
+class LiveFillNudgeTests(unittest.TestCase):
+    def test_buy_walks_toward_high(self):
+        self.assertEqual(
+            nudge_limit_price(side="buy", base=1000, low=900, high=1100, attempt=0, steps=4),
+            1000,
+        )
+        self.assertEqual(
+            nudge_limit_price(side="buy", base=1000, low=900, high=1100, attempt=4, steps=4),
+            1100,
+        )
+        mid = nudge_limit_price(side="buy", base=1000, low=900, high=1100, attempt=2, steps=4)
+        self.assertGreater(mid, 1000)
+        self.assertLess(mid, 1100)
+
+    def test_sell_walks_toward_low(self):
+        self.assertEqual(
+            nudge_limit_price(side="sell", base=1000, low=900, high=1100, attempt=0, steps=4),
+            1000,
+        )
+        self.assertEqual(
+            nudge_limit_price(side="sell", base=1000, low=900, high=1100, attempt=4, steps=4),
+            900,
+        )
 
 
 if __name__ == "__main__":

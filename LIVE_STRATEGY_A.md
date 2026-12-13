@@ -15,9 +15,13 @@ signals (`RELATIVE_BUY_HOLD`).
 ## Safety (live fills)
 
 - Bootstrap and rotation **never** treat “queued to core” toasts as fills
-- After a real sell fill, buy failure / timeout / exception **freezes** the live
-  account so the next tick cannot bootstrap عیار with cash by mistake
+- After a real sell fill the worker **does not freeze**. It cancels resting
+  tickets and nudges limit prices toward the band edge (`fill_attempts` /
+  `fill_nudge_steps` in `strategy_a_live.yaml`) until the buy fills and the
+  rotation completes. Mid-rotation cash is tracked as `details.awaiting_buy`
+  so bootstrap cannot spend it on عیار by mistake; the next tick resumes the buy
 - Worker and `manual_live_rotate.py` share `runtime_state/karamad_live.lock`
+- `frozen` remains only for an explicit ops freeze, not automatic post-sell lock
 
 ## Enable on the VPS
 
@@ -44,7 +48,8 @@ touching paper.
 ## Tables
 
 `live_orders` and `live_account_state` — not `transactions` / `positions_current`.
-If a sell fills and the buy fails, live state is frozen and Bale is notified.
+If a sell fills and the buy is still open, state stays `awaiting_buy` (not frozen)
+and Bale is notified while retries continue.
 
 ## ChromeDriver on Iranian VPS
 

@@ -13,6 +13,7 @@ import yaml
 from dotenv import load_dotenv
 
 from app.database import Base, SessionLocal, engine
+from app.live.fill import nudge_limit_price
 from app.live.karamad_client import KaramadClient
 from app.live.policy import order_only_queued, order_rejected
 from app.live.sizing import (
@@ -104,6 +105,9 @@ class LiveStrategyAWorker:
             os.getenv("KARAMAD_CONFIRM_SECONDS", execution.get("confirm_seconds", 2))
         )
         self.poll_seconds = float(execution.get("poll_seconds", 20))
+        self.fill_attempts = max(1, int(execution.get("fill_attempts", 5)))
+        self.fill_wait_seconds = float(execution.get("fill_wait_seconds", 45))
+        self.fill_nudge_steps = max(1, int(execution.get("fill_nudge_steps", 4)))
         self.enabled = _env_bool("KARAMAD_LIVE_ENABLED", True)
         self.dry_run = _env_bool("KARAMAD_DRY_RUN", True)
         self.kill_path = PROJECT_ROOT / "runtime_state" / "LIVE_A_KILL"
@@ -181,17 +185,20 @@ class LiveStrategyAWorker:
         load_dotenv(PROJECT_ROOT / ".env", override=True)
         self.enabled = _env_bool("KARAMAD_LIVE_ENABLED", True)
         self.dry_run = _env_bool("KARAMAD_DRY_RUN", True)
+        try:
+            with (PROJECT_ROOT / "config" / "strategy_a_live.yaml").open("r", encoding="utf-8") as fh:
+                self.cfg = yaml.safe_load(fh) or {}
+        except Exception:
+            logger.exception("reload live yaml failed")
+        capital = self.cfg.get("capital") or {}
         if os.getenv("KARAMAD_MAX_TOMAN"):
             self.cap_rial = toman_to_rial(os.getenv("KARAMAD_MAX_TOMAN"))
         else:
-            capital = self.cfg.get("capital") or {}
-            try:
-                with (PROJECT_ROOT / "config" / "strategy_a_live.yaml").open("r", encoding="utf-8") as fh:
-                    self.cfg = yaml.safe_load(fh) or {}
-                capital = self.cfg.get("capital") or {}
-            except Exception:
-                logger.exception("reload live yaml failed")
             self.cap_rial = toman_to_rial(capital.get("max_toman", 50_000_000))
+        execution = self.cfg.get("execution") or {}
+        self.fill_attempts = max(1, int(execution.get("fill_attempts", self.fill_attempts)))
+        self.fill_wait_seconds = float(execution.get("fill_wait_seconds", self.fill_wait_seconds))
+        self.fill_nudge_steps = max(1, int(execution.get("fill_nudge_steps", self.fill_nudge_steps)))
         self.client.username = os.getenv("KARAMAD_USERNAME", "").strip()
         self.client.password = os.getenv("KARAMAD_PASSWORD", "").strip()
 
@@ -213,7 +220,13 @@ class LiveStrategyAWorker:
 
         state = self.store.get_state()
         if state["frozen"]:
+            # Manual/ops freeze only — worker never auto-freezes after a sell.
             logger.warning("Live account frozen: %s", state["freeze_reason"])
+            return
+
+        awaiting = (state.get("details") or {}).get("awaiting_buy")
+        if awaiting and (not state["current_symbol"] or state["current_units"] <= 0):
+            self._resume_awaiting_buy(awaiting)
             return
 
         if not state["current_symbol"] or state["current_units"] <= 0:
@@ -354,36 +367,322 @@ class LiveStrategyAWorker:
             self.store.update_order(order_id, status="FAILED", error_message=str(exc))
             self.client.save_debug("bootstrap_error")
 
-    def _freeze_after_sell(
+    def _cancel_quiet(self, symbol: str | None) -> None:
+        if not symbol:
+            return
+        try:
+            self.client.cancel_open_orders(symbol)
+        except Exception:
+            logger.exception("cancel_open_orders failed symbol=%s", symbol)
+
+    def _mark_awaiting_buy(
         self,
         *,
         order_id: int,
-        reason: str,
         source_symbol: str,
-        target_symbol: str | None,
+        target_symbol: str,
+        signal_id: int,
+        sell_notional: Decimal,
+        sell_qty: int,
+        sell_price: int,
+        sell_label: str | None,
+        reason: str,
         broker_notification: str | None = None,
-        details: dict | None = None,
     ) -> None:
-        """Cash after a filled sell must never fall through to bootstrap."""
-        try:
-            if target_symbol:
-                self.client.cancel_open_orders(target_symbol)
-            if source_symbol:
-                self.client.cancel_open_orders(source_symbol)
-        except Exception:
-            logger.exception("cancel_open_orders after sell failed")
+        """Cash after sell: block bootstrap and resume buy on the next tick (no freeze)."""
+        self._cancel_quiet(target_symbol)
+        self._cancel_quiet(source_symbol)
+        awaiting = {
+            "target_symbol": target_symbol,
+            "source_symbol": source_symbol,
+            "signal_id": signal_id,
+            "order_id": order_id,
+            "sell_notional": str(sell_notional),
+            "sell_qty": sell_qty,
+            "sell_price": sell_price,
+            "sell_label": sell_label,
+            "reason": reason,
+        }
         self.store.set_state(
-            frozen=True,
-            freeze_reason=reason,
+            frozen=False,
+            freeze_reason=None,
             current_symbol=None,
             current_units=Decimal("0"),
+            details={"awaiting_buy": awaiting},
         )
         self.store.update_order(
             order_id,
-            status="PARTIAL",
+            status="AWAITING_FILL",
             broker_notification=broker_notification,
             error_message=reason,
-            details=details or {},
+            details={"phase": "BUY_RETRY", "awaiting_buy": awaiting},
+        )
+
+    def _clear_awaiting_buy_details(self) -> dict:
+        state = self.store.get_state()
+        details = dict(state.get("details") or {})
+        details.pop("awaiting_buy", None)
+        return details
+
+    def _sell_with_retries(
+        self,
+        *,
+        symbol: str,
+        qty: int,
+        base_price: int,
+        order_id: int,
+    ) -> tuple[bool, str | None, str | None, int]:
+        """Cancel + nudge sell toward band low until inventory is flat."""
+        last_label: str | None = None
+        last_notif: str | None = None
+        last_price = int(base_price)
+        if self.dry_run:
+            label, notif = self.client.place_limit(
+                symbol=symbol,
+                side="sell",
+                price=last_price,
+                quantity=qty,
+                actually_click=False,
+            )
+            return True, label, notif, last_price
+
+        for attempt in range(self.fill_attempts):
+            self.client.select_symbol(symbol)
+            high, low = self.client.read_threshold_prices()
+            last_price = nudge_limit_price(
+                side="sell",
+                base=int(base_price),
+                low=int(low),
+                high=int(high),
+                attempt=attempt,
+                steps=self.fill_nudge_steps,
+            )
+            logger.info(
+                "sell attempt %s/%s %s x%s @ %s (base=%s band=%s-%s)",
+                attempt + 1,
+                self.fill_attempts,
+                symbol,
+                qty,
+                last_price,
+                base_price,
+                low,
+                high,
+            )
+            last_label, last_notif = self.client.place_limit(
+                symbol=symbol,
+                side="sell",
+                price=last_price,
+                quantity=qty,
+                actually_click=True,
+            )
+            if order_rejected(last_notif):
+                self._cancel_quiet(symbol)
+                continue
+            self.store.update_order(
+                order_id,
+                status="AWAITING_FILL",
+                broker_notification=last_notif,
+                details={
+                    "sell_button": last_label,
+                    "phase": "SELL",
+                    "attempt": attempt + 1,
+                    "sell_price": last_price,
+                },
+            )
+            if self.client.wait_until_sold(symbol, timeout=self.fill_wait_seconds):
+                return True, last_label, last_notif, last_price
+            self._cancel_quiet(symbol)
+            time.sleep(1.5)
+        return False, last_label, last_notif, last_price
+
+    def _buy_with_retries(
+        self,
+        *,
+        symbol: str,
+        base_price: int,
+        sell_notional: Decimal,
+        order_id: int,
+        sell_label: str | None = None,
+    ) -> tuple[bool, Decimal, str | None, str | None, int, int]:
+        """Cancel + nudge buy toward band high until holdings appear."""
+        last_label: str | None = None
+        last_notif: str | None = None
+        last_price = int(base_price)
+        last_qty = 0
+        if self.dry_run:
+            balances = self.client.read_balances()
+            power = int(balances.get("قدرت خرید سهام") or 0)
+            budget = rotation_buy_budget_rial(
+                buying_power_rial=power, sell_notional_rial=sell_notional
+            )
+            last_qty = int(qty_for_budget(budget_rial=budget, price_rial=last_price))
+            label, notif = self.client.place_limit(
+                symbol=symbol,
+                side="buy",
+                price=last_price,
+                quantity=max(1, last_qty),
+                actually_click=False,
+            )
+            return True, Decimal(max(1, last_qty)), label, notif, last_price, power
+
+        power = 0
+        for attempt in range(self.fill_attempts):
+            balances = self.client.read_balances()
+            power = int(balances.get("قدرت خرید سهام") or 0)
+            if power <= 0 and attempt == 0:
+                time.sleep(5)
+                balances = self.client.read_balances()
+                power = int(balances.get("قدرت خرید سهام") or 0)
+            self.client.select_symbol(symbol)
+            high, low = self.client.read_threshold_prices()
+            quotes = self.store.latest_active_quotes()
+            ask = int(Decimal(str((quotes.get(symbol) or {}).get("best_ask") or base_price)))
+            last_price = nudge_limit_price(
+                side="buy",
+                base=ask if ask > 0 else int(base_price),
+                low=int(low),
+                high=int(high),
+                attempt=attempt,
+                steps=self.fill_nudge_steps,
+            )
+            budget = rotation_buy_budget_rial(
+                buying_power_rial=power, sell_notional_rial=sell_notional
+            )
+            last_qty = int(qty_for_budget(budget_rial=budget, price_rial=last_price))
+            if last_qty <= 0 or not meets_etf_min_notional(qty=last_qty, price_rial=last_price):
+                logger.warning(
+                    "buy attempt %s skip: power=%s budget=%s qty=%s price=%s",
+                    attempt + 1,
+                    power,
+                    budget,
+                    last_qty,
+                    last_price,
+                )
+                time.sleep(3)
+                continue
+            logger.info(
+                "buy attempt %s/%s %s x%s @ %s (ask=%s band=%s-%s)",
+                attempt + 1,
+                self.fill_attempts,
+                symbol,
+                last_qty,
+                last_price,
+                ask,
+                low,
+                high,
+            )
+            last_label, last_notif = self.client.place_limit(
+                symbol=symbol,
+                side="buy",
+                price=last_price,
+                quantity=last_qty,
+                actually_click=True,
+            )
+            if order_rejected(last_notif):
+                self._cancel_quiet(symbol)
+                continue
+            self.store.update_order(
+                order_id,
+                status="AWAITING_FILL",
+                broker_notification=last_notif,
+                details={
+                    "sell_button": sell_label,
+                    "buy_button": last_label,
+                    "phase": "BUY",
+                    "attempt": attempt + 1,
+                    "buy_price": last_price,
+                },
+            )
+            filled = self.client.wait_until_bought(
+                symbol,
+                min_qty=max(1, int(Decimal(last_qty) * Decimal("0.9"))),
+                timeout=self.fill_wait_seconds,
+            )
+            if filled is not None and int(filled) > 0:
+                return True, Decimal(int(filled)), last_label, last_notif, last_price, power
+            self._cancel_quiet(symbol)
+            time.sleep(1.5)
+        return False, Decimal(0), last_label, last_notif, last_price, power
+
+    def _resume_awaiting_buy(self, awaiting: dict) -> None:
+        target = str(awaiting.get("target_symbol") or "")
+        source = str(awaiting.get("source_symbol") or "")
+        order_id = int(awaiting.get("order_id") or 0)
+        signal_id = int(awaiting.get("signal_id") or 0)
+        sell_notional = Decimal(str(awaiting.get("sell_notional") or 0))
+        sell_qty = int(awaiting.get("sell_qty") or 0)
+        sell_price = int(awaiting.get("sell_price") or 0)
+        sell_label = awaiting.get("sell_label")
+        if not target or order_id <= 0 or sell_notional <= 0:
+            logger.error("awaiting_buy payload incomplete: %s", awaiting)
+            return
+        if not is_whitelisted(target, self.whitelist):
+            logger.error("awaiting_buy target not whitelisted: %s", target)
+            return
+        notify_ops(f"Live A ادامه خرید بعد از فروش: {source} → {target} (بدون فریز)")
+        quotes = self.store.latest_active_quotes()
+        base_ask = int(Decimal(str((quotes.get(target) or {}).get("best_ask") or 0))) or sell_price
+        ok, filled_qty, buy_label, buy_notif, buy_price, _power = self._buy_with_retries(
+            symbol=target,
+            base_price=base_ask,
+            sell_notional=sell_notional,
+            order_id=order_id,
+            sell_label=sell_label,
+        )
+        if not ok:
+            self._mark_awaiting_buy(
+                order_id=order_id,
+                source_symbol=source,
+                target_symbol=target,
+                signal_id=signal_id,
+                sell_notional=sell_notional,
+                sell_qty=sell_qty,
+                sell_price=sell_price,
+                sell_label=sell_label,
+                reason="BUY_RETRY_PENDING",
+                broker_notification=buy_notif,
+            )
+            notify_ops(
+                f"Live A هنوز خرید {target} پر نشده؛ قیمت را دوباره جابه‌جا می‌کنم. فریز نیست."
+            )
+            return
+        details = self._clear_awaiting_buy_details()
+        details.update(
+            {
+                "cost_rial": int(filled_qty * Decimal(buy_price)),
+                "entry_price": int(buy_price),
+            }
+        )
+        self.store.set_state(
+            current_symbol=target,
+            current_units=filled_qty,
+            last_signal_id=signal_id or None,
+            frozen=False,
+            freeze_reason=None,
+            details=details,
+        )
+        self.store.update_order(
+            order_id,
+            status="FILLED",
+            price=Decimal(buy_price),
+            quantity=filled_qty,
+            broker_notification=buy_notif,
+            error_message=None,
+            details={
+                "sell_qty": sell_qty,
+                "sell_price": sell_price,
+                "buy_qty": int(filled_qty),
+                "buy_price": buy_price,
+                "sell_button": sell_label,
+                "buy_button": buy_label,
+                "resumed": True,
+            },
+        )
+        notify_ops(
+            f"⚡️ حساب واقعی | Rotation Strategy A (ادامه)\n"
+            f"{source} → {target}\n"
+            f"فروش {sell_qty} @ {sell_price:,} ریال | "
+            f"خرید {int(filled_qty)} @ {buy_price:,} ریال"
         )
 
     def _execute_rotation(self, item: dict) -> None:
@@ -407,6 +706,10 @@ class LiveStrategyAWorker:
             return
         state = self.store.get_state()
         sell_filled = False
+        sell_notional = Decimal("0")
+        sell_price_used = 0
+        sell_label: str | None = None
+        units = 0
         try:
             if not source_symbol or not target_symbol:
                 self.store.update_order(order_id, status="REJECTED", error_message="MISSING_SYMBOL")
@@ -447,164 +750,108 @@ class LiveStrategyAWorker:
                 self.store.update_order(order_id, status="SKIPPED", error_message="NO_LIVE_UNITS")
                 return
 
-            sell_price = int(Decimal(str(source_bid)))
-            buy_price = int(Decimal(str(target_ask)))
-            sell_notional = Decimal(units) * Decimal(sell_price)
-            sell_label, sell_notif = self.client.place_limit(
+            sell_base = int(Decimal(str(source_bid)))
+            buy_base = int(Decimal(str(target_ask)))
+            sold, sell_label, sell_notif, sell_price_used = self._sell_with_retries(
                 symbol=source_symbol,
-                side="sell",
-                price=sell_price,
-                quantity=units,
-                actually_click=not self.dry_run,
+                qty=units,
+                base_price=sell_base,
+                order_id=order_id,
             )
-            if self.dry_run:
-                sell_ok, sell_reason = True, "DRY_RUN"
-            elif order_rejected(sell_notif):
-                sell_ok, sell_reason = False, sell_notif or "SELL_REJECTED"
-            else:
-                # Click accepted or queued — wait for inventory, never toast-as-fill.
-                self.store.update_order(
-                    order_id,
-                    status="AWAITING_FILL",
-                    broker_notification=sell_notif,
-                    details={"sell_button": sell_label, "phase": "SELL"},
-                )
-                sell_ok, sell_reason = True, sell_notif or "WAITING_FILL"
-            if not sell_ok:
+            if not sold:
                 self.store.update_order(
                     order_id,
                     status="FAILED",
                     broker_notification=sell_notif,
-                    error_message=f"SELL_FAILED:{sell_reason}",
-                    details={"sell_button": sell_label},
-                )
-                self.client.save_debug(f"sell_failed_{signal_id}")
-                notify_ops(f"Live A فروش {source_symbol} ناموفق: {sell_reason}")
-                return
-
-            if not self.dry_run:
-                sold = self.client.wait_until_sold(source_symbol, timeout=90)
-                if not sold:
-                    try:
-                        self.client.cancel_open_orders(source_symbol)
-                    except Exception:
-                        logger.exception("cancel after SELL_NOT_FILLED failed")
-                    self.store.update_order(
-                        order_id,
-                        status="FAILED",
-                        broker_notification=sell_notif,
-                        error_message="SELL_NOT_FILLED",
-                        details={
-                            "sell_button": sell_label,
-                            "held_symbol": source_symbol,
-                            "held_units": units,
-                        },
-                    )
-                    self.client.save_debug(f"sell_not_filled_{signal_id}")
-                    notify_ops(
-                        f"Live A فروش {source_symbol} به هسته رفت ولی پر نشد. "
-                        f"هلدینگ {units} واحد سر جایش ماند؛ خریدی زده نشد."
-                    )
-                    return
-                sell_filled = True
-                self.store.set_state(current_symbol=None, current_units=Decimal("0"))
-
-            balances = self.client.read_balances()
-            power = int(balances.get("قدرت خرید سهام") or 0)
-            budget = rotation_buy_budget_rial(
-                buying_power_rial=power, sell_notional_rial=sell_notional
-            )
-            buy_qty = qty_for_budget(budget_rial=budget, price_rial=buy_price)
-            if not self.dry_run and not meets_etf_min_notional(qty=buy_qty, price_rial=buy_price):
-                time.sleep(5)
-                balances = self.client.read_balances()
-                power = int(balances.get("قدرت خرید سهام") or 0)
-                budget = rotation_buy_budget_rial(
-                    buying_power_rial=power, sell_notional_rial=sell_notional
-                )
-                buy_qty = qty_for_budget(budget_rial=budget, price_rial=buy_price)
-            if buy_qty <= 0 or not meets_etf_min_notional(qty=buy_qty, price_rial=buy_price):
-                self._freeze_after_sell(
-                    order_id=order_id,
-                    reason="SELL_OK_BUY_BELOW_ETF_MIN",
-                    source_symbol=source_symbol,
-                    target_symbol=target_symbol,
-                    broker_notification=sell_notif,
-                    details={"power": power, "budget": str(budget), "buy_price": buy_price},
-                )
-                notify_ops(
-                    "Live A فروش پر شد ولی بودجه خرید زیر کف ۱ میلیون ریال صندوق ماند. حساب فریز شد."
-                )
-                return
-
-            buy_label, buy_notif = self.client.place_limit(
-                symbol=target_symbol,
-                side="buy",
-                price=buy_price,
-                quantity=int(buy_qty),
-                actually_click=not self.dry_run,
-            )
-            if self.dry_run:
-                buy_ok, buy_reason = True, "DRY_RUN"
-                filled_qty = int(buy_qty)
-            elif order_rejected(buy_notif):
-                buy_ok, buy_reason = False, buy_notif or "BUY_REJECTED"
-                filled_qty = None
-            else:
-                self.store.update_order(
-                    order_id,
-                    status="AWAITING_FILL",
-                    broker_notification=buy_notif,
+                    error_message="SELL_NOT_FILLED_AFTER_RETRIES",
                     details={
                         "sell_button": sell_label,
-                        "buy_button": buy_label,
-                        "phase": "BUY",
+                        "held_symbol": source_symbol,
+                        "held_units": units,
+                        "attempts": self.fill_attempts,
                     },
                 )
-                filled_qty = self.client.wait_until_bought(
-                    target_symbol, min_qty=max(1, int(buy_qty * Decimal("0.9"))), timeout=90
-                )
-                buy_ok = filled_qty is not None and int(filled_qty) > 0
-                buy_reason = buy_notif or ("BOUGHT" if buy_ok else "BUY_NOT_FILLED")
-            if not buy_ok:
-                self._freeze_after_sell(
-                    order_id=order_id,
-                    reason=f"SELL_OK_BUY_FAILED:{buy_reason}",
-                    source_symbol=source_symbol,
-                    target_symbol=target_symbol,
-                    broker_notification=buy_notif,
-                    details={"sell_ok": True, "buy_button": buy_label},
-                )
-                self.client.save_debug(f"buy_failed_{signal_id}")
+                self.client.save_debug(f"sell_not_filled_{signal_id}")
                 notify_ops(
-                    f"Live A فروش {source_symbol} موفق، خرید {target_symbol} ناموفق. فریز شد.\n{buy_reason}"
+                    f"Live A فروش {source_symbol} بعد از {self.fill_attempts} بار جابه‌جایی قیمت پر نشد. "
+                    f"هلدینگ سر جایش ماند."
                 )
                 return
 
-            buy_qty = Decimal(int(filled_qty if filled_qty is not None else buy_qty))
+            sell_notional = Decimal(units) * Decimal(sell_price_used)
+            sell_filled = True
+            if not self.dry_run:
+                self.store.set_state(
+                    current_symbol=None,
+                    current_units=Decimal("0"),
+                    frozen=False,
+                    freeze_reason=None,
+                    details={
+                        "awaiting_buy": {
+                            "target_symbol": target_symbol,
+                            "source_symbol": source_symbol,
+                            "signal_id": signal_id,
+                            "order_id": order_id,
+                            "sell_notional": str(sell_notional),
+                            "sell_qty": units,
+                            "sell_price": sell_price_used,
+                            "sell_label": sell_label,
+                            "reason": "SELL_FILLED_BUYING",
+                        }
+                    },
+                )
+
+            ok, filled_qty, buy_label, buy_notif, buy_price, _power = self._buy_with_retries(
+                symbol=target_symbol,
+                base_price=buy_base,
+                sell_notional=sell_notional,
+                order_id=order_id,
+                sell_label=sell_label,
+            )
+            if not ok:
+                self._mark_awaiting_buy(
+                    order_id=order_id,
+                    source_symbol=source_symbol,
+                    target_symbol=target_symbol,
+                    signal_id=signal_id,
+                    sell_notional=sell_notional,
+                    sell_qty=units,
+                    sell_price=sell_price_used,
+                    sell_label=sell_label,
+                    reason="SELL_OK_BUY_RETRY_PENDING",
+                    broker_notification=buy_notif,
+                )
+                self.client.save_debug(f"buy_retry_{signal_id}")
+                notify_ops(
+                    f"Live A فروش {source_symbol} پر شد؛ خرید {target_symbol} هنوز کامل نیست. "
+                    f"فریز نمی‌شود — تیک بعدی دوباره قیمت را جابه‌جا می‌کند.\n{buy_notif}"
+                )
+                return
+
             if not self.dry_run:
                 self.store.set_state(
                     current_symbol=target_symbol,
-                    current_units=buy_qty,
+                    current_units=filled_qty,
                     last_signal_id=signal_id,
                     frozen=False,
                     freeze_reason=None,
                     details={
-                        "cost_rial": int(buy_qty * Decimal(str(target_ask))),
-                        "entry_price": int(Decimal(str(target_ask))),
+                        "cost_rial": int(filled_qty * Decimal(buy_price)),
+                        "entry_price": int(buy_price),
                     },
                 )
             self.store.update_order(
                 order_id,
                 status="DRY_RUN" if self.dry_run else "FILLED",
-                price=Decimal(str(target_ask)),
-                quantity=buy_qty,
+                price=Decimal(buy_price),
+                quantity=filled_qty,
                 broker_notification=buy_notif,
+                error_message=None,
                 details={
                     "sell_qty": units,
-                    "sell_price": str(source_bid),
-                    "buy_qty": int(buy_qty),
-                    "buy_price": str(target_ask),
+                    "sell_price": sell_price_used,
+                    "buy_qty": int(filled_qty),
+                    "buy_price": buy_price,
                     "sell_button": sell_label,
                     "buy_button": buy_label,
                 },
@@ -613,22 +860,27 @@ class LiveStrategyAWorker:
             notify_ops(
                 f"⚡️ {mode}Rotation Strategy A\n"
                 f"{source_symbol} → {target_symbol}\n"
-                f"فروش {units} @ {int(Decimal(str(source_bid))):,} ریال | "
-                f"خرید {int(buy_qty)} @ {int(Decimal(str(target_ask))):,} ریال"
+                f"فروش {units} @ {sell_price_used:,} ریال | "
+                f"خرید {int(filled_qty)} @ {buy_price:,} ریال"
             )
         except Exception as exc:
             logger.exception("rotation failed signal=%s", signal_id)
             self.client.save_debug(f"rotate_error_{signal_id}")
-            if sell_filled:
-                self._freeze_after_sell(
+            if sell_filled and source_symbol and target_symbol:
+                self._mark_awaiting_buy(
                     order_id=order_id,
-                    reason=f"SELL_OK_EXCEPTION:{exc}",
-                    source_symbol=source_symbol or "",
+                    source_symbol=source_symbol,
                     target_symbol=target_symbol,
-                    details={"exception": str(exc)},
+                    signal_id=signal_id,
+                    sell_notional=sell_notional or (Decimal(units) * Decimal(sell_price_used or 0)),
+                    sell_qty=units,
+                    sell_price=sell_price_used,
+                    sell_label=sell_label,
+                    reason=f"SELL_OK_EXCEPTION:{exc}",
                 )
                 notify_ops(
-                    f"Live A بعد از فروش {source_symbol} خطا خورد و فریز شد تا bootstrap اشتباه نزند.\n{exc}"
+                    f"Live A بعد از فروش {source_symbol} خطا خورد؛ فریز نیست — "
+                    f"خرید {target_symbol} را دوباره امتحان می‌کنم.\n{exc}"
                 )
             else:
                 self.store.update_order(order_id, status="FAILED", error_message=str(exc))

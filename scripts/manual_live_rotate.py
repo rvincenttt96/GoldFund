@@ -20,6 +20,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 load_dotenv(PROJECT_ROOT / ".env")
 
 from app.database import SessionLocal  # noqa: E402
+from app.live.fill import nudge_limit_price  # noqa: E402
 from app.live.karamad_client import KaramadClient  # noqa: E402
 from app.live.notify import notify_ops  # noqa: E402
 from app.live.policy import order_rejected  # noqa: E402
@@ -32,6 +33,9 @@ from app.live.sizing import (  # noqa: E402
 from app.live.store import LiveStore  # noqa: E402
 
 LIVE_LOCK_PATH = PROJECT_ROOT / "runtime_state" / "karamad_live.lock"
+FILL_ATTEMPTS = 5
+FILL_WAIT_SECONDS = 45
+FILL_NUDGE_STEPS = 4
 
 logging.basicConfig(
     level=logging.INFO,
@@ -161,73 +165,128 @@ def main() -> int:
         if source_bid <= 0:
             raise RuntimeError(f"QUOTE_MISSING bid={source_bid}")
 
+        import time
+
         client.select_symbol(args.source)
         qty = args.qty or int(client.read_sellable_qty() or 0)
         if qty <= 0:
             raise RuntimeError("NO_SELLABLE_QTY")
-        source_bid = client.clamp_price(source_bid)
-        sell_notional = Decimal(qty) * Decimal(source_bid)
-        logger.info("selling %s x%s @ %s", args.source, qty, source_bid)
-        sell_label, sell_notif = client.place_limit(
-            symbol=args.source, side="sell", price=source_bid, quantity=qty, actually_click=True
-        )
-        if order_rejected(sell_notif):
-            raise RuntimeError(f"SELL_REJECTED:{sell_notif}")
-        if not client.wait_until_sold(args.source, timeout=120):
-            raise RuntimeError(f"SELL_NOT_FILLED:{sell_notif}")
+        sell_base = int(source_bid)
+        sell_label = None
+        sell_notif = None
+        sell_price = sell_base
+        sold = False
+        for attempt in range(FILL_ATTEMPTS):
+            high, low = client.read_threshold_prices()
+            sell_price = nudge_limit_price(
+                side="sell",
+                base=sell_base,
+                low=int(low),
+                high=int(high),
+                attempt=attempt,
+                steps=FILL_NUDGE_STEPS,
+            )
+            logger.info("manual sell attempt %s @ %s", attempt + 1, sell_price)
+            sell_label, sell_notif = client.place_limit(
+                symbol=args.source,
+                side="sell",
+                price=sell_price,
+                quantity=qty,
+                actually_click=True,
+            )
+            if order_rejected(sell_notif):
+                try:
+                    client.cancel_open_orders(args.source)
+                except Exception:
+                    logger.exception("manual cancel after sell reject")
+                continue
+            if client.wait_until_sold(args.source, timeout=FILL_WAIT_SECONDS):
+                sold = True
+                break
+            try:
+                client.cancel_open_orders(args.source)
+            except Exception:
+                logger.exception("manual cancel after sell miss")
+            time.sleep(1.5)
+        if not sold:
+            raise RuntimeError(f"SELL_NOT_FILLED_AFTER_RETRIES:{sell_notif}")
 
-        balances = client.read_balances()
-        power = int(balances.get("قدرت خرید سهام") or 0)
-        budget = rotation_buy_budget_rial(buying_power_rial=power, sell_notional_rial=sell_notional)
-        if not meets_etf_min_notional(
-            qty=qty_for_budget(budget_rial=budget, price_rial=target_ask),
-            price_rial=target_ask,
-        ):
-            logger.info("waiting for proceeds power=%s budget=%s", power, budget)
-            import time
-
-            time.sleep(8)
+        sell_notional = Decimal(qty) * Decimal(sell_price)
+        buy_label = None
+        buy_notif = None
+        buy_price = int(target_ask)
+        filled = None
+        power = 0
+        for attempt in range(FILL_ATTEMPTS):
             balances = client.read_balances()
             power = int(balances.get("قدرت خرید سهام") or 0)
+            if power <= 0 and attempt == 0:
+                time.sleep(8)
+                balances = client.read_balances()
+                power = int(balances.get("قدرت خرید سهام") or 0)
+            client.select_symbol(args.target)
+            high, low = client.read_threshold_prices()
+            buy_price = nudge_limit_price(
+                side="buy",
+                base=int(target_ask),
+                low=int(low),
+                high=int(high),
+                attempt=attempt,
+                steps=FILL_NUDGE_STEPS,
+            )
             budget = rotation_buy_budget_rial(
                 buying_power_rial=power, sell_notional_rial=sell_notional
             )
-        buy_qty = qty_for_budget(budget_rial=budget, price_rial=target_ask)
-        if not meets_etf_min_notional(qty=buy_qty, price_rial=target_ask):
-            raise RuntimeError(f"BUY_BELOW_ETF_MIN power={power} budget={budget} ask={target_ask}")
-
-        logger.info("buying %s x%s @ quote %s (clamp happens after symbol select)", args.target, int(buy_qty), target_ask)
-        buy_label, buy_notif = client.place_limit(
-            symbol=args.target,
-            side="buy",
-            price=target_ask,
-            quantity=int(buy_qty),
-            actually_click=True,
-        )
-        if order_rejected(buy_notif):
-            store.set_state(
-                frozen=True,
-                freeze_reason=f"MANUAL_SELL_OK_BUY_FAILED:{buy_notif}",
-                current_symbol=None,
-                current_units=Decimal("0"),
+            buy_qty = qty_for_budget(budget_rial=budget, price_rial=buy_price)
+            if not meets_etf_min_notional(qty=buy_qty, price_rial=buy_price):
+                logger.info("manual buy wait power=%s budget=%s", power, budget)
+                time.sleep(3)
+                continue
+            logger.info("manual buy attempt %s %s x%s @ %s", attempt + 1, args.target, int(buy_qty), buy_price)
+            buy_label, buy_notif = client.place_limit(
+                symbol=args.target,
+                side="buy",
+                price=buy_price,
+                quantity=int(buy_qty),
+                actually_click=True,
             )
-            raise RuntimeError(f"BUY_REJECTED:{buy_notif}")
-        filled = client.wait_until_bought(
-            args.target, min_qty=max(1, int(buy_qty * Decimal("0.9"))), timeout=120
-        )
-        if filled is None or int(filled) <= 0:
+            if order_rejected(buy_notif):
+                try:
+                    client.cancel_open_orders(args.target)
+                except Exception:
+                    logger.exception("manual cancel after buy reject")
+                continue
+            filled = client.wait_until_bought(
+                args.target, min_qty=max(1, int(buy_qty * Decimal("0.9"))), timeout=FILL_WAIT_SECONDS
+            )
+            if filled is not None and int(filled) > 0:
+                break
             try:
                 client.cancel_open_orders(args.target)
-                client.cancel_open_orders(args.source)
             except Exception:
-                logger.exception("manual cancel_open_orders failed")
+                logger.exception("manual cancel after buy miss")
+            filled = None
+            time.sleep(1.5)
+        if filled is None or int(filled) <= 0:
             store.set_state(
-                frozen=True,
-                freeze_reason="MANUAL_SELL_OK_BUY_NOT_FILLED",
+                frozen=False,
+                freeze_reason=None,
                 current_symbol=None,
                 current_units=Decimal("0"),
+                details={
+                    "awaiting_buy": {
+                        "target_symbol": args.target,
+                        "source_symbol": args.source,
+                        "order_id": order_id,
+                        "sell_notional": str(sell_notional),
+                        "sell_qty": qty,
+                        "sell_price": sell_price,
+                        "sell_label": sell_label,
+                        "reason": "MANUAL_BUY_RETRY_PENDING",
+                    }
+                },
             )
-            raise RuntimeError(f"BUY_NOT_FILLED:{buy_notif}")
+            raise RuntimeError(f"BUY_NOT_FILLED_AFTER_RETRIES:{buy_notif}")
 
         store.set_state(
             current_symbol=args.target,
@@ -235,23 +294,23 @@ def main() -> int:
             frozen=False,
             freeze_reason=None,
             details={
-                "cost_rial": int(Decimal(int(filled)) * Decimal(target_ask)),
-                "entry_price": int(target_ask),
+                "cost_rial": int(Decimal(int(filled)) * Decimal(buy_price)),
+                "entry_price": int(buy_price),
                 "manual_sync": True,
             },
         )
         store.update_order(
             order_id,
             status="FILLED",
-            price=Decimal(target_ask),
+            price=Decimal(buy_price),
             quantity=Decimal(int(filled)),
             broker_notification=buy_notif,
             details={
                 "kind": "manual_catchup",
                 "sell_qty": qty,
-                "sell_price": source_bid,
+                "sell_price": sell_price,
                 "buy_qty": int(filled),
-                "buy_price": target_ask,
+                "buy_price": buy_price,
                 "sell_button": sell_label,
                 "buy_button": buy_label,
                 "power_after_sell": power,
