@@ -3,7 +3,16 @@ from __future__ import annotations
 from decimal import Decimal
 import unittest
 
-from app.live.policy import FAIL_WORDS, OK_WORDS, notification_ok, order_only_queued, order_rejected
+from app.live.fill import nudge_limit_price
+from app.live.policy import (
+    CLAIMED_SIGNAL_STATUSES,
+    FAIL_WORDS,
+    NO_RECLAIM_STATUSES,
+    OK_WORDS,
+    notification_ok,
+    order_only_queued,
+    order_rejected,
+)
 from app.live.sizing import (
     is_whitelisted,
     live_buy_budget_rial,
@@ -57,18 +66,6 @@ class LiveSizingTests(unittest.TestCase):
 
 
 class LiveNotificationTests(unittest.TestCase):
-    def test_success_and_failure_words(self):
-        ok, _ = notification_ok("سفارش با موفقیت ثبت شد")
-        self.assertTrue(ok)
-        bad, reason = notification_ok("خطا: قدرت خرید کافی نیست")
-        self.assertFalse(bad)
-        self.assertIn("کافی نیست", reason)
-        missing, code = notification_ok(None)
-        self.assertFalse(missing)
-        self.assertEqual(code, "NO_BROKER_NOTIFICATION")
-        self.assertTrue(any("موفق" in w for w in OK_WORDS))
-        self.assertTrue(any("خطا" in w for w in FAIL_WORDS))
-
     def test_queued_core_toast_is_not_a_fill(self):
         toast = (
             "گوهر - ثبت سفارش در هسته\n"
@@ -77,6 +74,29 @@ class LiveNotificationTests(unittest.TestCase):
         )
         self.assertTrue(order_only_queued(toast))
         self.assertFalse(order_rejected(toast))
+        ok, reason = notification_ok(toast)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "QUEUED_NOT_FILLED")
+
+    def test_clear_accept_still_ok(self):
+        ok, _ = notification_ok("سفارش با موفقیت ثبت شد")
+        self.assertTrue(ok)
+
+    def test_bare_success_substring_alone_is_not_enough(self):
+        # Old OK_WORDS used bare "موفق" which matched queued "موفقیت".
+        self.assertNotIn("موفق", OK_WORDS)
+        ok, _ = notification_ok("عملیات با موفقیت انجام گردید در سامانه")
+        # Without pending words and without exact OK phrases → not ok
+        self.assertFalse(ok)
+
+    def test_failure_words(self):
+        bad, reason = notification_ok("خطا: قدرت خرید کافی نیست")
+        self.assertFalse(bad)
+        self.assertIn("کافی نیست", reason)
+        missing, code = notification_ok(None)
+        self.assertFalse(missing)
+        self.assertEqual(code, "NO_BROKER_NOTIFICATION")
+        self.assertTrue(any("کافی نیست" in w for w in FAIL_WORDS))
 
     def test_etf_min_notional_rejects_crumb_tickets(self):
         self.assertFalse(meets_etf_min_notional(qty=1, price_rial=200_000))
@@ -107,6 +127,38 @@ class LiveNotificationTests(unittest.TestCase):
         ok, _ = notification_ok(text)
         self.assertFalse(ok)
         self.assertTrue(order_rejected(text))
+
+    def test_reclaim_status_sets(self):
+        self.assertIn("AWAITING_FILL", NO_RECLAIM_STATUSES)
+        self.assertIn("SUBMITTED", NO_RECLAIM_STATUSES)
+        self.assertNotIn("FAILED", NO_RECLAIM_STATUSES)
+        self.assertIn("PENDING", CLAIMED_SIGNAL_STATUSES)
+        self.assertNotIn("FAILED", CLAIMED_SIGNAL_STATUSES)
+
+
+class LiveFillNudgeTests(unittest.TestCase):
+    def test_buy_walks_toward_high(self):
+        self.assertEqual(
+            nudge_limit_price(side="buy", base=1000, low=900, high=1100, attempt=0, steps=4),
+            1000,
+        )
+        self.assertEqual(
+            nudge_limit_price(side="buy", base=1000, low=900, high=1100, attempt=4, steps=4),
+            1100,
+        )
+        mid = nudge_limit_price(side="buy", base=1000, low=900, high=1100, attempt=2, steps=4)
+        self.assertGreater(mid, 1000)
+        self.assertLess(mid, 1100)
+
+    def test_sell_walks_toward_low(self):
+        self.assertEqual(
+            nudge_limit_price(side="sell", base=1000, low=900, high=1100, attempt=0, steps=4),
+            1000,
+        )
+        self.assertEqual(
+            nudge_limit_price(side="sell", base=1000, low=900, high=1100, attempt=4, steps=4),
+            900,
+        )
 
 
 if __name__ == "__main__":

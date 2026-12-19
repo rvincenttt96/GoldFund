@@ -13,6 +13,10 @@ execution:
   unit_step: 1
   confirm_seconds: 2
   poll_seconds: 20
+  # Cancel + reprice toward band edge until the rotation leg fills.
+  fill_attempts: 5
+  fill_wait_seconds: 45
+  fill_nudge_steps: 4
 
 whitelist:
   - "عیار"
