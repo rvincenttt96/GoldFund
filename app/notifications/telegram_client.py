@@ -1,12 +1,22 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import html
 import os
 from pathlib import Path
+import re
 from typing import Any, Optional
 
 import requests
 from andro_cfw import CFWSession
+
+
+_BOLD_RE = re.compile(r"\*\*\s*(.+?)\s*\*\*")
+
+
+def _format_telegram_html(text: str) -> str:
+    escaped = html.escape(text, quote=False)
+    return _BOLD_RE.sub(r"<b>\1</b>", escaped)
 
 
 class TelegramAPIError(RuntimeError):
@@ -91,6 +101,22 @@ class TelegramBotClient:
                 f"Telegram message exceeds 4096 characters: {len(text)}"
             )
 
+        html_text = _format_telegram_html(text)
+        if len(html_text) <= 4096:
+            response = self.session.post(
+                self._url("sendMessage"),
+                json={
+                    "chat_id": self.config.chat_id,
+                    "text": html_text,
+                    "parse_mode": "HTML",
+                },
+                timeout=self.config.timeout_seconds,
+            )
+            try:
+                return self._parse_response(response)
+            except TelegramAPIError:
+                pass
+
         response = self.session.post(
             self._url("sendMessage"),
             json={
@@ -113,13 +139,17 @@ class TelegramBotClient:
         if not path.is_file():
             raise FileNotFoundError(path)
 
+        data: dict[str, Any] = {
+            "chat_id": self.config.chat_id,
+            "caption": _format_telegram_html(caption) if caption else "",
+        }
+        if caption:
+            data["parse_mode"] = "HTML"
+
         with path.open("rb") as fh:
             response = self.session.post(
                 self._url("sendDocument"),
-                data={
-                    "chat_id": self.config.chat_id,
-                    "caption": caption,
-                },
+                data=data,
                 files={
                     "document": (
                         path.name,
