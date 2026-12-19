@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, asdict
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+import os
 import time
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
@@ -185,10 +186,33 @@ class TSETMCAdapter:
         src = config["data_sources"]["tsetmc"]
         net = config.get("network", {})
         tsetmc_net = net.get("tsetmc") or {}
+        api_base = os.getenv("TSETMC_API_BASE", "").strip().rstrip("/")
+        relay_token = os.getenv("TSETMC_RELAY_TOKEN", "").strip()
+
+        def _rewrite(url: str) -> str:
+            if api_base and url.startswith("https://cdn.tsetmc.com"):
+                return api_base + url[len("https://cdn.tsetmc.com"):]
+            return url
+
+        headers = None
+        if relay_token:
+            headers = {
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/126.0.0.0 Safari/537.36"
+                ),
+                "Accept": "application/json, text/plain, */*",
+                "Accept-Language": "fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7",
+                "Origin": "https://tsetmc.com",
+                "Referer": "https://tsetmc.com/",
+                "X-Relay-Token": relay_token,
+            }
+
         return cls(
-            price_url=src["price_url"],
-            nav_url=src["nav_url"],
-            order_book_url=src["order_book_url"],
+            price_url=_rewrite(src["price_url"]),
+            nav_url=_rewrite(src["nav_url"]),
+            order_book_url=_rewrite(src["order_book_url"]),
             timeout_seconds=tsetmc_net.get(
                 "timeout_seconds", net.get("timeout_seconds", 15)
             ),
@@ -197,6 +221,7 @@ class TSETMCAdapter:
                 "retry_backoff_seconds",
                 net.get("retry_backoff_seconds", 1.2),
             ),
+            headers=headers,
         )
 
     def _get_json(
