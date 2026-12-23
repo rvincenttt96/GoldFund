@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import base64
+import io
 import logging
 import os
 import random
 import re
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Optional
 
-from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+from PIL import Image, ImageFilter, ImageOps
 from selenium import webdriver
 from selenium.common.exceptions import StaleElementReferenceException, TimeoutException, WebDriverException
 from selenium.webdriver.chrome.options import Options
@@ -28,10 +31,20 @@ try:
 except ImportError:
     easyocr = None
 
+try:
+    import ddddocr
+except ImportError:
+    ddddocr = None
+
 
 _DIGIT_MAP = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 _NUM_RE = re.compile(r"[\d۰-۹٠-٩]+(?:[٬,]\d{3})*")
 _OCR_READER = None
+_DDDD_DEFAULT = None
+_DDDD_BETA = None
+CAPTCHA_DIGITS = 5
+LOGIN_ATTEMPTS = 8
+CAPTCHA_REFRESHES = 5
 logger = logging.getLogger("wallex_gold.live.karamad")
 
 
@@ -81,6 +94,135 @@ def human_type(element, text, min_delay=0.04, max_delay=0.10):
     for char in text:
         element.send_keys(char)
         time.sleep(random.uniform(min_delay, max_delay))
+
+
+def digits_only(text: str) -> str:
+    return re.sub(r"\D", "", (text or "").translate(_DIGIT_MAP))
+
+
+def login_error_is_fatal(detail: str) -> bool:
+    """Credential and lock errors will not heal by solving another captcha."""
+    text = detail or ""
+    markers = (
+        "نام کاربری",
+        "رمز عبور نامعتبر",
+        "قفل",
+        "مسدود",
+    )
+    return any(marker in text for marker in markers)
+
+
+def choose_captcha_digits(candidates: list[str], *, length: int = CAPTCHA_DIGITS) -> str:
+    """Pick a unique majority exact-length digit string from OCR candidates."""
+    cleaned = [digits_only(item) for item in candidates]
+    exact = [item for item in cleaned if len(item) == length]
+    if not exact:
+        return ""
+    ranked = Counter(exact).most_common()
+    if len(ranked) > 1 and ranked[0][1] == ranked[1][1]:
+        return ""
+    return ranked[0][0]
+
+
+def decode_captcha_src(src: str) -> Optional[Image.Image]:
+    raw = (src or "").strip()
+    if "base64," not in raw:
+        return None
+    payload = raw.split("base64,", 1)[1].strip()
+    try:
+        data = base64.b64decode(payload)
+        return Image.open(io.BytesIO(data)).convert("RGB")
+    except Exception:
+        logger.exception("captcha base64 decode failed")
+        return None
+
+
+def _png_bytes(img: Image.Image) -> bytes:
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def captcha_image_variants(img: Image.Image) -> list[Image.Image]:
+    """Mild variants only. Hard thresholds destroy Karamad's noisy digits."""
+    rgb = img.convert("RGB")
+    gray = ImageOps.grayscale(rgb)
+    return [
+        rgb,
+        gray,
+        gray.filter(ImageFilter.MedianFilter(3)),
+        rgb.resize((rgb.width * 2, rgb.height * 2), Image.Resampling.LANCZOS),
+        ImageOps.autocontrast(gray),
+    ]
+
+
+def _dddd_models():
+    global _DDDD_DEFAULT, _DDDD_BETA
+    if ddddocr is None:
+        return []
+    models = []
+    if _DDDD_DEFAULT is None:
+        _DDDD_DEFAULT = ddddocr.DdddOcr(show_ad=False)
+    models.append(_DDDD_DEFAULT)
+    if _DDDD_BETA is None:
+        try:
+            _DDDD_BETA = ddddocr.DdddOcr(show_ad=False, beta=True)
+        except Exception:
+            logger.warning("ddddocr beta model unavailable")
+            _DDDD_BETA = False
+    if _DDDD_BETA:
+        models.append(_DDDD_BETA)
+    return models
+
+
+def _tesseract_captcha(img: Image.Image) -> list[str]:
+    if pytesseract is None:
+        return []
+    gray = ImageOps.grayscale(img.convert("RGB"))
+    up = gray.resize((gray.width * 3, gray.height * 3), Image.Resampling.LANCZOS)
+    reads = []
+    for variant in (img, gray, up, ImageOps.autocontrast(up)):
+        try:
+            reads.append(
+                pytesseract.image_to_string(
+                    variant,
+                    config="--psm 7 -c tessedit_char_whitelist=0123456789",
+                )
+                or ""
+            )
+        except Exception as exc:
+            logger.warning("tesseract captcha ocr failed: %s", exc)
+            break
+    return reads
+
+
+def ocr_captcha_image(img: Image.Image) -> str:
+    candidates: list[str] = []
+    models = []
+    try:
+        models = _dddd_models()
+    except Exception:
+        logger.exception("ddddocr init failed")
+    if models:
+        for variant in captcha_image_variants(img):
+            payload = _png_bytes(variant)
+            for model in models:
+                try:
+                    candidates.append(model.classification(payload) or "")
+                except Exception:
+                    logger.exception("ddddocr captcha ocr failed")
+        chosen = choose_captcha_digits(candidates)
+        if chosen:
+            return chosen
+    candidates.extend(_tesseract_captcha(img))
+    reader = _get_ocr_reader()
+    if reader is not None:
+        try:
+            result = reader.readtext(img, detail=0, allowlist="0123456789", paragraph=False)
+            candidates.append("".join(result))
+        except Exception:
+            logger.exception("easyocr captcha ocr failed")
+    return choose_captcha_digits(candidates)
 
 
 def set_native_value(driver, element, value: str):
@@ -248,7 +390,9 @@ class KaramadClient:
             url = (self.driver.current_url or "").lower()
         except WebDriverException:
             return False
-        return "dashboard" in url or "premium" in url
+        if "/auth/login" in url:
+            return False
+        return "/dashboard" in url or "/premium" in url
 
     def ensure_dashboard(self) -> None:
         try:
@@ -268,79 +412,219 @@ class KaramadClient:
             self.close()
             raise
 
-    def login(self) -> bool:
-        self.start()
+    def _fill_login_input(self, element, value: str) -> None:
+        driver = self.driver
+        driver.execute_script(
+            "arguments[0].scrollIntoView({block:'center'}); arguments[0].focus();",
+            element,
+        )
+        try:
+            element.click()
+        except Exception:
+            pass
+        clear_field(element)
+        human_type(element, value)
+        actual = element.get_attribute("value") or ""
+        if actual != value:
+            set_native_value(driver, element, value)
+            actual = element.get_attribute("value") or ""
+        if actual != value:
+            raise RuntimeError(f"LOGIN_FIELD_MISMATCH expected_len={len(value)} actual_len={len(actual)}")
+
+    def _captcha_image(self):
+        captcha_img = wait_visible(
+            self.driver, (By.CSS_SELECTOR, "app-login app-captcha img"), timeout=20
+        )
+        WebDriverWait(self.driver, 10).until(
+            lambda d: "base64," in (
+                d.find_element(By.CSS_SELECTOR, "app-login app-captcha img").get_attribute("src") or ""
+            )
+        )
+        captcha_img = self.driver.find_element(By.CSS_SELECTOR, "app-login app-captcha img")
+        src = captcha_img.get_attribute("src") or ""
+        img = decode_captcha_src(src)
+        raw_path = self.artifact_dir / "captcha.png"
+        if img is None:
+            captcha_img.screenshot(str(raw_path))
+            img = Image.open(raw_path).convert("RGB")
+        else:
+            img.save(raw_path)
+        return img, src
+
+    def refresh_captcha(self) -> None:
         driver = self.driver
         try:
-            driver.get(self.login_url)
-            time.sleep(random.uniform(2.0, 3.0))
-            if self.is_logged_in():
-                logger.info("Karamad session still valid, skip login form")
-                return True
-            try:
-                username_field = wait_visible(driver, (By.CSS_SELECTOR, "app-login form input"), timeout=8)
-            except TimeoutException:
-                if self.is_logged_in():
-                    logger.info("Karamad redirected to dashboard, skip login form")
-                    return True
-                username_field = wait_visible(driver, (By.CSS_SELECTOR, "app-login form input"))
-            clear_field(username_field)
-            human_type(username_field, self.username)
-            password_field = wait_visible(driver, (By.CSS_SELECTOR, "app-login lib-virtual-keyboard input"))
-            clear_field(password_field)
-            human_type(password_field, self.password)
-            captcha_text = self.solve_captcha()
-            captcha_input = wait_visible(driver, (By.CSS_SELECTOR, "app-login app-captcha input"))
-            clear_field(captcha_input)
-            human_type(captcha_input, captcha_text)
-            button = wait_clickable(driver, (By.CSS_SELECTOR, "app-login form button"))
-            driver.execute_script("arguments[0].click();", button)
-            WebDriverWait(driver, 20).until(
-                lambda d: "dashboard" in (d.current_url or "").lower()
-                or "premium" in (d.current_url or "").lower()
+            old = ""
+            imgs = driver.find_elements(By.CSS_SELECTOR, "app-login app-captcha img")
+            if imgs:
+                old = imgs[0].get_attribute("src") or ""
+            btn = driver.find_element(
+                By.CSS_SELECTOR, "app-login app-captcha .input-group-append"
             )
-            return True
+            driver.execute_script("arguments[0].click();", btn)
+            if old:
+                WebDriverWait(driver, 8).until(
+                    lambda d: (
+                        d.find_element(By.CSS_SELECTOR, "app-login app-captcha img").get_attribute("src")
+                        or ""
+                    )
+                    != old
+                )
+            else:
+                time.sleep(0.8)
         except Exception:
-            logger.exception(
-                "Karamad login failed url=%s",
-                getattr(driver, "current_url", "?"),
-            )
-            try:
-                self.read_notification(timeout=3)
-                self.save_debug("login_failed")
-            except Exception:
-                pass
+            logger.exception("captcha refresh click failed")
+
+    def _captcha_control_valid(self) -> bool:
+        try:
+            host = self.driver.find_element(By.CSS_SELECTOR, "app-login app-captcha")
+            classes = host.get_attribute("class") or ""
+            value = self.driver.find_element(By.CSS_SELECTOR, "app-login input#captcha").get_attribute("value") or ""
+            return "ng-valid" in classes and "ng-invalid" not in classes and len(digits_only(value)) == CAPTCHA_DIGITS
+        except Exception:
             return False
 
-    def solve_captcha(self) -> str:
-        driver = self.driver
-        captcha_img = wait_visible(driver, (By.CSS_SELECTOR, "app-login app-captcha img"), timeout=20)
-        raw_path = self.artifact_dir / "captcha.png"
-        processed_path = self.artifact_dir / "captcha_processed.png"
-        captcha_img.screenshot(str(raw_path))
-        img = Image.open(raw_path)
-        img = ImageEnhance.Contrast(img).enhance(3.2)
-        img = img.filter(ImageFilter.SHARPEN)
-        img = img.convert("L")
-        img = ImageOps.autocontrast(img, cutoff=2)
-        img = img.point(lambda x: 0 if x < 125 else 255)
-        img.save(processed_path)
+    def _fill_captcha(self, captcha_text: str) -> None:
+        captcha_input = wait_visible(self.driver, (By.CSS_SELECTOR, "app-login input#captcha"))
+        self._fill_login_input(captcha_input, captcha_text)
+        try:
+            captcha_input.send_keys(Keys.TAB)
+        except Exception:
+            pass
+        try:
+            WebDriverWait(self.driver, 3).until(lambda d: self._captcha_control_valid())
+        except TimeoutException:
+            # Angular CVA sometimes misses the first keystroke burst; type again.
+            self._fill_login_input(captcha_input, captcha_text)
+            captcha_input.send_keys(Keys.TAB)
+            WebDriverWait(self.driver, 3).until(lambda d: self._captcha_control_valid())
 
-        text = ""
-        if pytesseract is not None:
-            text = pytesseract.image_to_string(
-                img,
-                config="--psm 7 -c tessedit_char_whitelist=0123456789",
-            )
-            text = re.sub(r"\D", "", text or "")
-        if len(text) < 4:
-            reader = _get_ocr_reader()
-            if reader is not None:
-                result = reader.readtext(
-                    str(processed_path), detail=0, allowlist="0123456789", paragraph=False
+    def _solve_fresh_captcha(self) -> str:
+        last = ""
+        for refresh_i in range(CAPTCHA_REFRESHES):
+            img, src = self._captcha_image()
+            last = ocr_captcha_image(img)
+            logger.info("Captcha digits=%s refresh=%s", last or "<empty>", refresh_i)
+            if len(last) != CAPTCHA_DIGITS:
+                self.refresh_captcha()
+                continue
+            _img, latest_src = self._captcha_image()
+            if latest_src and src and latest_src != src:
+                logger.info("Captcha image changed during OCR, reading the new one")
+                continue
+            return last
+        raise RuntimeError(f"CAPTCHA_OCR_FAILED last={last or '<empty>'}")
+
+    def _wait_login_outcome(self, timeout: float = 20.0) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.is_logged_in():
+                return True
+            note = self.read_notification(timeout=1)
+            if note:
+                logger.warning("Karamad login notification: %s", note)
+                return False
+            time.sleep(0.25)
+        return self.is_logged_in()
+
+    def _login_error_text(self) -> str:
+        driver = self.driver
+        chunks = []
+        note = self.read_notification(timeout=2)
+        if note:
+            chunks.append(note)
+        try:
+            host = driver.find_element(By.CSS_SELECTOR, "app-login app-captcha")
+            if "ng-invalid" in (host.get_attribute("class") or ""):
+                chunks.append("CAPTCHA_INVALID")
+        except Exception:
+            pass
+        try:
+            body = driver.find_element(By.TAG_NAME, "body").text or ""
+            for line in body.splitlines():
+                line = line.strip()
+                if any(word in line for word in ("اشتباه", "نامعتبر", "کد امنیتی", "خطا")):
+                    chunks.append(line)
+        except Exception:
+            pass
+        return " | ".join(dict.fromkeys(chunks))
+
+    def _login_once(self) -> bool:
+        driver = self.driver
+        driver.get(self.login_url)
+        time.sleep(random.uniform(1.2, 2.0))
+        if self.is_logged_in():
+            logger.info("Karamad session still valid, skip login form")
+            return True
+        username_field = wait_visible(
+            driver, (By.CSS_SELECTOR, "app-login input[formcontrolname='username']"), timeout=15
+        )
+        self._fill_login_input(username_field, self.username)
+        password_field = wait_visible(
+            driver, (By.CSS_SELECTOR, "app-login lib-virtual-keyboard input")
+        )
+        self._fill_login_input(password_field, self.password)
+
+        captcha_text = self._solve_fresh_captcha()
+        self._fill_captcha(captcha_text)
+        typed = (
+            driver.find_element(By.CSS_SELECTOR, "app-login input#captcha").get_attribute("value") or ""
+        )
+        if digits_only(typed) != captcha_text:
+            raise RuntimeError(f"CAPTCHA_FIELD_MISMATCH typed_len={len(typed)}")
+        if not self._captcha_control_valid():
+            raise RuntimeError("CAPTCHA_CONTROL_INVALID")
+
+        button = wait_clickable(
+            driver, (By.CSS_SELECTOR, "app-login form button[type='submit']")
+        )
+        driver.execute_script("arguments[0].click();", button)
+        if self._wait_login_outcome():
+            return True
+        raise RuntimeError(self._login_error_text() or "LOGIN_REJECTED")
+
+    def login(self) -> bool:
+        self.start()
+        last_error = ""
+        for attempt in range(1, LOGIN_ATTEMPTS + 1):
+            try:
+                if self._login_once():
+                    logger.info("Karamad login ok attempt=%s url=%s", attempt, self.driver.current_url)
+                    return True
+            except Exception as exc:
+                last_error = str(exc)
+                detail = ""
+                try:
+                    detail = self._login_error_text()
+                except Exception:
+                    pass
+                logger.warning(
+                    "Karamad login attempt %s/%s failed url=%s err=%s detail=%s",
+                    attempt,
+                    LOGIN_ATTEMPTS,
+                    getattr(self.driver, "current_url", "?"),
+                    last_error,
+                    detail,
                 )
-                text = re.sub(r"\D", "", "".join(result).strip())
-        if not text:
+                self.save_debug(f"login_failed_{attempt}")
+                if login_error_is_fatal(f"{last_error} {detail}"):
+                    logger.error("Karamad login stopped: broker rejected credentials")
+                    return False
+                try:
+                    self.refresh_captcha()
+                except Exception:
+                    pass
+                time.sleep(0.8)
+        logger.error("Karamad login failed after %s attempts: %s", LOGIN_ATTEMPTS, last_error)
+        self.save_debug("login_failed")
+        return False
+
+    def solve_captcha(self) -> str:
+        img, _src = self._captcha_image()
+        processed_path = self.artifact_dir / "captcha_processed.png"
+        ImageOps.grayscale(img).save(processed_path)
+        text = ocr_captcha_image(img)
+        if len(text) != CAPTCHA_DIGITS:
             raise RuntimeError("CAPTCHA_OCR_FAILED")
         logger.info("Captcha digits=%s", text)
         return text
@@ -631,6 +915,7 @@ class KaramadClient:
         return False
 
     def wait_until_bought(self, symbol: str, *, min_qty: int, timeout: float = 90.0) -> Optional[int]:
+        """Return filled qty only when holdings/sellable reach min_qty; else None on timeout."""
         deadline = time.time() + timeout
         last: Optional[int] = None
         need = max(1, int(min_qty))
@@ -641,13 +926,25 @@ class KaramadClient:
                 qty = self.read_sellable_qty() or 0
                 held = self.read_holdings_qty() or 0
                 last = max(qty, held)
-                logger.info("wait_until_bought %s sellable=%s holdings=%s need>=%s", symbol, qty, held, need)
+                logger.info(
+                    "wait_until_bought %s sellable=%s holdings=%s need>=%s",
+                    symbol,
+                    qty,
+                    held,
+                    need,
+                )
                 if last >= need:
                     return last
             except Exception:
                 logger.exception("wait_until_bought poll failed symbol=%s", symbol)
             time.sleep(3)
-        return last
+        logger.warning(
+            "wait_until_bought timeout symbol=%s last=%s need>=%s",
+            symbol,
+            last,
+            need,
+        )
+        return None
 
     def read_notification(self, timeout=8) -> Optional[str]:
         try:
@@ -658,6 +955,9 @@ class KaramadClient:
             return None
 
     def save_debug(self, prefix: str = "error") -> None:
+        if self.driver is None:
+            logger.warning("debug artifact skipped; chrome session is closed")
+            return
         try:
             png = self.artifact_dir / f"{prefix}.png"
             html = self.artifact_dir / f"{prefix}.html"
@@ -775,8 +1075,17 @@ class KaramadClient:
         label = (btn.text or "").replace("\n", " ").strip()
         if symbol not in label:
             raise RuntimeError(f"button {label} is not {symbol}")
-        # Refill immediately before click; Angular resets ceiling/qty=1 during delays.
+        # Let Angular settle, then refill — it often resets ceiling/qty=1 during delays.
+        time.sleep(self.confirm_seconds)
         self.fill_order_panel(limited, int(quantity))
+        btn = wait_clickable(
+            self.driver,
+            (By.XPATH, f"//app-dashboard-common-order-panel//button[contains(., '{word}')]"),
+            timeout=10,
+        )
+        label = (btn.text or "").replace("\n", " ").strip()
+        if symbol not in label:
+            raise RuntimeError(f"button {label} is not {symbol}")
         if not actually_click:
             logger.info("DRY_RUN skip click %s", label)
             return f"DRY_RUN:{label}", None
@@ -785,7 +1094,6 @@ class KaramadClient:
             btn,
         )
         logger.info("clicked %s @ %s x%s", label, limited, quantity)
-        notif = None
         time.sleep(3)
         notif = self.read_notification()
         return label, notif

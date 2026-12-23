@@ -9,6 +9,8 @@ schedule:
   - Wednesday
   holidays:
   - '2026-08-30'
+  - '2026-12-22'
+  - '2026-12-23'
   open_status_time: '12:00'
   warmup_time: '12:03'
   active_start: '12:05'
