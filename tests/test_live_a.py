@@ -4,6 +4,7 @@ from decimal import Decimal
 import unittest
 
 from app.live.fill import nudge_limit_price
+from app.live.karamad_client import choose_captcha_digits, digits_only, login_error_is_fatal
 from app.live.policy import (
     CLAIMED_SIGNAL_STATUSES,
     FAIL_WORDS,
@@ -134,6 +135,25 @@ class LiveNotificationTests(unittest.TestCase):
         self.assertNotIn("FAILED", NO_RECLAIM_STATUSES)
         self.assertIn("PENDING", CLAIMED_SIGNAL_STATUSES)
         self.assertNotIn("FAILED", CLAIMED_SIGNAL_STATUSES)
+
+
+class LiveCaptchaOcrTests(unittest.TestCase):
+    def test_digits_only_strips_noise(self):
+        self.assertEqual(digits_only(" 35a873 "), "35873")
+        self.assertEqual(digits_only("۴۴۶۴۹"), "44649")
+
+    def test_choose_requires_exact_five_digits(self):
+        self.assertEqual(choose_captcha_digits(["4", "3587", "35873", "35873", "99999"]), "35873")
+        self.assertEqual(choose_captcha_digits(["4", "12", "abcdef"]), "")
+        self.assertEqual(choose_captcha_digits(["44649\n", "4464"]), "44649")
+
+    def test_choose_rejects_tied_votes(self):
+        self.assertEqual(choose_captcha_digits(["35873", "35875"]), "")
+        self.assertEqual(choose_captcha_digits(["22661", "22661", "22667"]), "22661")
+
+    def test_credential_errors_are_fatal(self):
+        self.assertTrue(login_error_is_fatal("نام کاربری یا رمز عبور نامعتبر است."))
+        self.assertFalse(login_error_is_fatal("کد امنیتی اشتباه وارد شده است"))
 
 
 class LiveFillNudgeTests(unittest.TestCase):
