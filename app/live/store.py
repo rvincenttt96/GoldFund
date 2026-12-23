@@ -173,6 +173,12 @@ class LiveStore:
             return None if row is None else str(row.symbol)
 
     def latest_active_quotes(self) -> dict[str, dict[str, Any]]:
+        cycle = self.latest_active_cycle()
+        if cycle is None:
+            return {}
+        return self.quotes_for_cycle(int(cycle["id"]))
+
+    def latest_active_cycle(self) -> Optional[dict[str, Any]]:
         with self.session_factory() as session:
             cycle = session.scalar(
                 select(MarketCycle)
@@ -184,5 +190,9 @@ class LiveStore:
                 .limit(1)
             )
             if cycle is None:
-                return {}
-            return self.quotes_for_cycle(int(cycle.id))
+                return None
+            return {
+                "id": int(cycle.id),
+                "market_date": cycle.market_date,
+                "market_is_open": bool(cycle.market_is_open),
+            }

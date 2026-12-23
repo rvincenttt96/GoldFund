@@ -188,6 +188,7 @@ class LiveStrategyAWorker:
         try:
             with (PROJECT_ROOT / "config" / "strategy_a_live.yaml").open("r", encoding="utf-8") as fh:
                 self.cfg = yaml.safe_load(fh) or {}
+            self.schedule = MarketSchedule.from_yaml(PROJECT_ROOT / "config" / "app.yaml")
         except Exception:
             logger.exception("reload live yaml failed")
         capital = self.cfg.get("capital") or {}
@@ -231,6 +232,11 @@ class LiveStrategyAWorker:
 
         if not state["current_symbol"] or state["current_units"] <= 0:
             self._maybe_bootstrap()
+            return
+
+        pending_manual = (state.get("details") or {}).get("pending_manual_rotation")
+        if pending_manual:
+            self._execute_pending_manual_rotation(pending_manual)
             return
 
         for item in self.store.pending_rotations():
@@ -647,6 +653,7 @@ class LiveStrategyAWorker:
             )
             return
         details = self._clear_awaiting_buy_details()
+        details.pop("pending_manual_rotation", None)
         details.update(
             {
                 "cost_rial": int(filled_qty * Decimal(buy_price)),
@@ -682,6 +689,169 @@ class LiveStrategyAWorker:
             f"⚡️ حساب واقعی | Rotation Strategy A (ادامه)\n"
             f"{source} → {target}\n"
             f"فروش {sell_qty} @ {sell_price:,} ریال | "
+            f"خرید {int(filled_qty)} @ {buy_price:,} ریال"
+        )
+
+    def _clear_pending_manual_rotation(self) -> dict:
+        state = self.store.get_state()
+        details = dict(state.get("details") or {})
+        details.pop("pending_manual_rotation", None)
+        return details
+
+    def _execute_pending_manual_rotation(self, pending: dict) -> None:
+        """Run an approved catch-up rotation on the next open session."""
+        source_symbol = str(pending.get("source_symbol") or "")
+        target_symbol = str(pending.get("target_symbol") or "")
+        signal_id = int(pending.get("signal_id") or 0)
+        state = self.store.get_state()
+        if state["current_symbol"] == target_symbol and state["current_units"] > 0:
+            details = self._clear_pending_manual_rotation()
+            self.store.set_state(details=details)
+            logger.info("pending manual rotation already held %s", target_symbol)
+            return
+        if not source_symbol or not target_symbol:
+            logger.error("pending manual rotation incomplete: %s", pending)
+            return
+        if state["current_symbol"] != source_symbol:
+            logger.warning(
+                "pending manual rotation skipped holding=%s source=%s",
+                state["current_symbol"],
+                source_symbol,
+            )
+            return
+        intent = f"MANUAL_CATCHUP:{signal_id or target_symbol}"
+        order_id = self.store.claim_intent(
+            intent,
+            signal_id=signal_id or None,
+            action="MANUAL_SYNC",
+            source_symbol=source_symbol,
+            target_symbol=target_symbol,
+            dry_run=self.dry_run,
+        )
+        if order_id is None:
+            return
+        cycle = self.store.latest_active_cycle()
+        today = datetime.now(self.schedule.timezone).date()
+        if (
+            cycle is None
+            or cycle.get("market_date") != today
+            or not cycle.get("market_is_open")
+        ):
+            self.store.update_order(order_id, status="SKIPPED", error_message="QUOTE_STALE")
+            logger.info("pending manual rotation waits for today's open-market cycle")
+            return
+        quotes = self.store.quotes_for_cycle(int(cycle["id"]))
+        source_quote = quotes.get(source_symbol, {})
+        target_quote = quotes.get(target_symbol, {})
+        source_bid = source_quote.get("best_bid")
+        target_ask = target_quote.get("best_ask")
+        if source_bid is None or target_ask is None:
+            self.store.update_order(order_id, status="SKIPPED", error_message="QUOTE_MISSING")
+            return
+        if source_quote.get("data_valid") is False or target_quote.get("data_valid") is False:
+            self.store.update_order(order_id, status="SKIPPED", error_message="QUOTE_INVALID")
+            logger.info("pending manual rotation waits for a valid open-market quote")
+            return
+        units = int(state["current_units"])
+        sell_base = int(Decimal(str(source_bid)))
+        buy_base = int(Decimal(str(target_ask)))
+        sold, sell_label, sell_notif, sell_price_used = self._sell_with_retries(
+            symbol=source_symbol,
+            qty=units,
+            base_price=sell_base,
+            order_id=order_id,
+        )
+        if not sold:
+            self.store.update_order(
+                order_id,
+                status="FAILED",
+                broker_notification=sell_notif,
+                error_message="SELL_NOT_FILLED_AFTER_RETRIES",
+            )
+            notify_ops(
+                f"Live A فروش {source_symbol} برای چرخش جامانده پر نشد؛ هلدینگ سر جایش ماند."
+            )
+            return
+        sell_notional = Decimal(units) * Decimal(sell_price_used)
+        if not self.dry_run:
+            details = dict(state.get("details") or {})
+            details["awaiting_buy"] = {
+                "target_symbol": target_symbol,
+                "source_symbol": source_symbol,
+                "signal_id": signal_id,
+                "order_id": order_id,
+                "sell_notional": str(sell_notional),
+                "sell_qty": units,
+                "sell_price": sell_price_used,
+                "sell_label": sell_label,
+                "reason": "MANUAL_SELL_FILLED_BUYING",
+            }
+            self.store.set_state(
+                current_symbol=None,
+                current_units=Decimal("0"),
+                frozen=False,
+                freeze_reason=None,
+                details=details,
+            )
+        ok, filled_qty, buy_label, buy_notif, buy_price, _power = self._buy_with_retries(
+            symbol=target_symbol,
+            base_price=buy_base,
+            sell_notional=sell_notional,
+            order_id=order_id,
+            sell_label=sell_label,
+        )
+        if not ok:
+            self._mark_awaiting_buy(
+                order_id=order_id,
+                source_symbol=source_symbol,
+                target_symbol=target_symbol,
+                signal_id=signal_id,
+                sell_notional=sell_notional,
+                sell_qty=units,
+                sell_price=sell_price_used,
+                sell_label=sell_label,
+                reason="MANUAL_SELL_OK_BUY_RETRY_PENDING",
+                broker_notification=buy_notif,
+            )
+            return
+        details = self._clear_pending_manual_rotation()
+        details.pop("awaiting_buy", None)
+        details.update(
+            {
+                "cost_rial": int(filled_qty * Decimal(buy_price)),
+                "entry_price": int(buy_price),
+            }
+        )
+        if not self.dry_run:
+            self.store.set_state(
+                current_symbol=target_symbol,
+                current_units=filled_qty,
+                last_signal_id=signal_id or None,
+                frozen=False,
+                freeze_reason=None,
+                details=details,
+            )
+        self.store.update_order(
+            order_id,
+            status="DRY_RUN" if self.dry_run else "FILLED",
+            price=Decimal(buy_price),
+            quantity=filled_qty,
+            broker_notification=buy_notif,
+            error_message=None,
+            details={
+                "sell_qty": units,
+                "sell_price": sell_price_used,
+                "buy_qty": int(filled_qty),
+                "buy_price": buy_price,
+                "sell_button": sell_label,
+                "buy_button": buy_label,
+                "catchup": True,
+            },
+        )
+        notify_ops(
+            f"⚡️ حساب واقعی | چرخش جامانده Strategy A\n"
+            f"{source_symbol} → {target_symbol}\n"
+            f"فروش {units} @ {sell_price_used:,} ریال | "
             f"خرید {int(filled_qty)} @ {buy_price:,} ریال"
         )
 

@@ -17,6 +17,14 @@ class MarketScheduleTest(unittest.TestCase):
         events = self.schedule.events_for_day(date(2026, 8, 14))
         self.assertEqual(events, [])
 
+    def test_dey_holidays_are_closed(self):
+        self.assertFalse(self.schedule.is_working_day(date(2026, 12, 22)))
+        self.assertFalse(self.schedule.is_working_day(date(2026, 12, 23)))
+        market_phases = {"OPEN_STATUS", "WARMUP", "ACTIVE", "CLOSE"}
+        holiday_events = self.schedule.events_for_day(date(2026, 12, 23))
+        self.assertFalse(any(event.phase in market_phases for event in holiday_events))
+        self.assertTrue(self.schedule.is_working_day(date(2026, 12, 26)))
+
     def test_saturday_schedule(self):
         events = self.schedule.events_for_day(date(2026, 8, 15))
         self.assertEqual(events[0].phase, "OPEN_STATUS")

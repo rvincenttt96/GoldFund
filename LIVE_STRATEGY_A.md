@@ -20,6 +20,8 @@ signals (`RELATIVE_BUY_HOLD`).
   `fill_nudge_steps` in `strategy_a_live.yaml`) until the buy fills and the
   rotation completes. Mid-rotation cash is tracked as `details.awaiting_buy`
   so bootstrap cannot spend it on عیار by mistake; the next tick resumes the buy
+- An approved catch-up rotation can be stored as `details.pending_manual_rotation`
+  and runs on the next open session if the live holding still matches the source
 - Worker and `manual_live_rotate.py` share `runtime_state/karamad_live.lock`
 - `frozen` remains only for an explicit ops freeze, not automatic post-sell lock
 
